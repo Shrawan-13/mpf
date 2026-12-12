@@ -94,6 +94,7 @@ jobs:
               --dir "$RUNNER_TEMP/mpf-cli"
           fi
           install -m 0755 "$RUNNER_TEMP/mpf-cli/mpf-linux-x86_64" "$RUNNER_TEMP/mpf-cli/mpf"
+          export PATH="$RUNNER_TEMP/mpf-cli:$PATH"
           echo "$RUNNER_TEMP/mpf-cli" >> "$GITHUB_PATH"
           mpf --version
           mpf doctor || true
