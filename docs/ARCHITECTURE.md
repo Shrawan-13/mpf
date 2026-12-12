@@ -79,6 +79,32 @@ future steps don't re-litigate them.
   Not yet: native-change rebuild loop inside `mpf dev`, asset push,
   QR/mDNS discovery (manual IP), debugger/REPL channels.
 
+## 4b. UI layer (Step 2, slice 1 — 0.5.x)
+
+- `runtime/lua/mpf/ui.lua` (bundled into every app; served by the dev
+  server): elements via `ui.h`, function components, `useState` /
+  `useEffect` hooks keyed by tree path + `key`, and a reconciler that
+  diffs and only calls the host for real changes. Host-side tests in
+  `tests/ui_test.lua` (mock host, plain LuaJIT).
+- Native side: persistent LuaJIT state + `MPF_HOST` C bridge
+  (`createView/setProp/setHandler/appendChild/removeChild/destroyView/
+  applyLayout/requestFrame`) into Kotlin `UiHost`, which builds real
+  Android views laid out by **Yoga** (vendored AAR in the template;
+  leaf views provide Yoga measure functions). Events return via
+  `nativeEvent`; frames via Choreographer → `__mpf_frame_tick`.
+- Host types: View, Text, Button, TextInput, ScrollView, Image,
+  Modal, Sheet (overlays with slide/fade). Styles are Yoga flexbox
+  props (% supported) + visual props (bg/border/opacity/font/color).
+- Navigation: `ui.Navigator` Lua stack component (push/pop/replace,
+  screens get `navigation` prop); transitions are instant swaps for
+  now — animated transitions ride the frame clock next.
+- Animation: `ui.animate` / `ui.timing` with easing, driven by the
+  host frame clock, updating state (re-renders diffs). Springs and
+  native-side interpolation later.
+- State survives hot reload: persistent Lua state + path-keyed hooks.
+- Not yet: on-device visual tuning, animated screen transitions,
+  SafeAreaView, virtualized lists, transforms, gestures, a11y props.
+
 ## 5. Builds happen in CI, driven by the released CLI
 
 APKs are **not compiled on the framework dev machine** (`--dry-run` is the
