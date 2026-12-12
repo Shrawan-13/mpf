@@ -27,10 +27,19 @@ binary and runs `mpf build android` on the `rawkit/` test app — LuaJIT
 cross-compile (cached), Gradle, APK out. Caches are latest-only: each run
 saves fresh keys and prunes all older `mpf-*` caches at the end.
 
+## Install (Linux)
+
+```sh
+curl -fsSL https://github.com/Shrawan-13/mpf/releases/latest/download/mpf-linux-x86_64 -o ~/.local/bin/mpf && chmod +x ~/.local/bin/mpf
+# make sure ~/.local/bin is in your PATH, then:
+mpf doctor
+mpf upgrade        # later: upgrade in place to the latest release
+```
+
 ## Quick start (Step 1)
 
 ```sh
-cargo build --release          # builds target/release/mpf
+cargo build --release          # or build from source
 export PATH="$PWD/target/release:$PATH"
 
 mpf doctor                     # toolchain check

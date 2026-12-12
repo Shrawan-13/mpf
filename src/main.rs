@@ -54,6 +54,7 @@ fn run(args: &[String]) -> i32 {
         Some("pkg") => cmd_pkg(&args[1..]),
         Some("build") => cmd_build(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
+        Some("upgrade") => cmd_upgrade(&args[1..]),
         Some("dev") => cmd_dev(&args[1..]),
         Some(other) => {
             eprintln!("mpf: unknown command '{other}'\n");
@@ -75,6 +76,7 @@ fn print_help() {
          \x20 mpf doctor                 check toolchain\n\
          \x20 mpf build android [--release] [--dry-run]\n\
          \x20 mpf run android\n\
+         \x20 mpf upgrade [--check]      upgrade this CLI to the latest release\n\
          \x20 mpf dev                    hot-reload dev session (@mpf/dev-client pkg)\n\
          \x20 mpf --version\n"
     );
@@ -863,6 +865,259 @@ fn cmd_run(args: &[String]) -> i32 {
             eprintln!("mpf: could not launch {activity}");
             1
         }
+    }
+}
+
+// ---------- upgrade (self-update from GitHub Releases) ----------
+
+const RELEASE_REPO: &str = "Shrawan-13/mpf";
+
+fn platform_asset_name() -> Option<&'static str> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("linux", "x86_64") => Some("mpf-linux-x86_64"),
+        ("linux", "aarch64") => Some("mpf-linux-aarch64"),
+        ("macos", "aarch64") => Some("mpf-macos-aarch64"),
+        ("macos", "x86_64") => Some("mpf-macos-x86_64"),
+        ("windows", "x86_64") => Some("mpf-windows-x86_64.exe"),
+        _ => None,
+    }
+}
+
+/// Fetch a URL as text via curl, falling back to wget (std-only CLI has no TLS stack).
+fn fetch_text(url: &str, headers: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "30"]);
+    for h in headers {
+        cmd.args(["-H", h]);
+    }
+    cmd.arg(url);
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        _ => {}
+    }
+    let mut cmd = Command::new("wget");
+    cmd.args(["-qO-", "--timeout=30"]);
+    for h in headers {
+        cmd.args([format!("--header={h}").as_str()]);
+    }
+    cmd.arg(url);
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        _ => Err(format!(
+            "could not fetch {url} (need curl or wget, and network)"
+        )),
+    }
+}
+
+fn download_to(url: &str, dest: &Path) -> Result<(), String> {
+    let status = Command::new("curl")
+        .args(["-fsSL", "--max-time", "600", "-o"])
+        .arg(dest)
+        .arg(url)
+        .status();
+    if matches!(status, Ok(s) if s.success()) {
+        return Ok(());
+    }
+    let status = Command::new("wget").arg("-qO").arg(dest).arg(url).status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err(format!("download failed: {url}")),
+    }
+}
+
+/// First JSON string value for `key` in `json` (tiny parser; GitHub API shape is stable).
+fn json_string_value(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)?;
+    let rest = &json[at + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn asset_download_url(json: &str, asset: &str) -> Option<String> {
+    let at = json.find(&format!("\"{asset}\""))?;
+    json_string_value(&json[at..], "browser_download_url")
+}
+
+fn parse_version(v: &str) -> Vec<u64> {
+    v.trim_start_matches('v')
+        .split(|c: char| c == '.' || c == '-' || c == '+')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// -1 / 0 / 1 comparing dotted versions (missing parts count as 0).
+fn compare_versions(a: &str, b: &str) -> i32 {
+    let (pa, pb) = (parse_version(a), parse_version(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+fn sha256_of_file(path: &Path) -> Option<String> {
+    for (prog, args) in [
+        ("sha256sum", vec![]),
+        ("shasum", vec!["-a", "256"]),
+        ("openssl", vec!["dgst", "-sha256", "-r"]),
+    ] {
+        if let Ok(out) = Command::new(prog).args(&args).arg(path).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let first = text.split_whitespace().next().unwrap_or("");
+                if first.len() == 64 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Some(first.to_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cmd_upgrade(args: &[String]) -> i32 {
+    let check_only = args.iter().any(|a| a == "--check");
+    let force = args.iter().any(|a| a == "--force");
+
+    let api = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
+    let json = match fetch_text(
+        &api,
+        &[
+            "Accept: application/vnd.github+json",
+            &format!("User-Agent: mpf-cli/{VERSION}"),
+        ],
+    ) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("mpf upgrade: {e}");
+            return 1;
+        }
+    };
+    let Some(tag) = json_string_value(&json, "tag_name") else {
+        eprintln!("mpf upgrade: could not parse latest release from GitHub");
+        return 1;
+    };
+    let latest = tag.trim_start_matches('v').to_string();
+    let newer = compare_versions(&latest, VERSION) > 0;
+
+    if !newer && !force {
+        println!("mpf {VERSION} is already the latest ({}).", tag);
+        return 0;
+    }
+    if check_only {
+        if newer {
+            println!("update available: {VERSION} -> {latest} (run `mpf upgrade`)");
+        } else {
+            println!("mpf {VERSION} is the latest version.");
+        }
+        return 0;
+    }
+    if !newer {
+        println!("--force: reinstalling mpf {VERSION} ...");
+    } else {
+        println!("upgrading mpf {VERSION} -> {latest} ...");
+    }
+
+    let Some(asset) = platform_asset_name() else {
+        eprintln!(
+            "mpf upgrade: no binary asset for {}/{} yet (published: linux x86_64)",
+            env::consts::OS,
+            env::consts::ARCH
+        );
+        return 1;
+    };
+    let Some(url) = asset_download_url(&json, asset) else {
+        eprintln!("mpf upgrade: release {tag} has no asset named {asset}");
+        return 1;
+    };
+
+    let exe = match env::current_exe().and_then(|p| p.canonicalize()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mpf upgrade: cannot locate current executable: {e}");
+            return 1;
+        }
+    };
+    let tmp = exe.with_file_name(format!(".mpf-upgrade-{}-{}", std::process::id(), latest));
+    if let Err(e) = download_to(&url, &tmp) {
+        eprintln!("mpf upgrade: {e}");
+        let _ = fs::remove_file(&tmp);
+        return 1;
+    }
+
+    // Verify sha256 if the release ships a checksum asset and a tool exists.
+    if let Some(sum_url) = asset_download_url(&json, &format!("{asset}.sha256")) {
+        match fetch_text(&sum_url, &[]) {
+            Ok(text) => {
+                let expected = text.split_whitespace().next().unwrap_or("").to_lowercase();
+                match sha256_of_file(&tmp) {
+                    Some(actual) if actual == expected => {
+                        println!("checksum OK ({expected:.16}...)");
+                    }
+                    Some(actual) => {
+                        eprintln!("mpf upgrade: CHECKSUM MISMATCH (expected {expected}, got {actual}); aborting");
+                        let _ = fs::remove_file(&tmp);
+                        return 1;
+                    }
+                    None => {
+                        eprintln!(
+                            "mpf upgrade: warning: no sha256 tool found, skipping verification"
+                        );
+                    }
+                }
+            }
+            Err(_) => eprintln!("mpf upgrade: warning: could not fetch checksum asset"),
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    // Same-directory rename: atomic on unix, replaces the running binary.
+    if let Err(e) = fs::rename(&tmp, &exe) {
+        eprintln!("mpf upgrade: could not replace {}: {e}", exe.display());
+        let _ = fs::remove_file(&tmp);
+        return 1;
+    }
+    println!("mpf upgraded to {latest}. run `mpf --version` to confirm.");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_compare() {
+        assert_eq!(compare_versions("0.2.0", "0.1.3"), 1);
+        assert_eq!(compare_versions("0.1.3", "v0.1.3"), 0);
+        assert_eq!(compare_versions("1.0", "1.0.0"), 0);
+        assert_eq!(compare_versions("0.9.9", "0.10.0"), -1);
+    }
+
+    #[test]
+    fn json_parse() {
+        let j = r#"{"tag_name":"v1.2.3","assets":[{"name":"mpf-linux-x86_64","browser_download_url":"https://example.com/mpf-linux-x86_64"}]}"#;
+        assert_eq!(json_string_value(j, "tag_name").unwrap(), "v1.2.3");
+        assert_eq!(
+            asset_download_url(j, "mpf-linux-x86_64").unwrap(),
+            "https://example.com/mpf-linux-x86_64"
+        );
     }
 }
 

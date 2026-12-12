@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MPF — LuaJIT app framework</title>
+  <meta name="description" content="MPF is a React-Native-like app framework where the app language is LuaJIT, with first-class native modules in Rust, Go, C and C++ baked into your app. Android first, then Linux, macOS and Windows.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="wordmark" href="./">MPF</a>
+      <nav class="site-nav" aria-label="External links">
+        <a href="https://github.com/Shrawan-13/mpf">GitHub</a>
+        <a href="https://github.com/Shrawan-13/mpf/releases">Releases</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <h1>MPF</h1>
+        <p class="tagline">Build apps in Lua. Use Rust, Go, C and C++ natively inside them.</p>
+        <p class="subtext">A React-Native-like app framework where the app language is LuaJIT, and native modules are first-class citizens in the same project — compiled by the <code>mpf</code> CLI and baked into your app. Android first, then Linux, macOS and Windows.</p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#install">Install the CLI</a>
+          <a class="button" href="https://github.com/Shrawan-13/mpf/releases">Downloads</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <h2>Install (Linux)</h2>
+        <p>Install the single-binary <code>mpf</code> CLI:</p>
+        <div class="code-block">
+          <button class="copy-button" type="button" data-copy-target="install-command">Copy</button>
+          <pre><code id="install-command">curl -fsSL https://github.com/Shrawan-13/mpf/releases/latest/download/mpf-linux-x86_64 -o ~/.local/bin/mpf &amp;&amp; chmod +x ~/.local/bin/mpf</code></pre>
+        </div>
+        <p class="note">Make sure <code>~/.local/bin</code> is in your PATH, then run: <code>mpf doctor</code></p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <h2>Upgrade</h2>
+        <p>Already installed? Upgrade in place:</p>
+        <div class="code-block">
+          <pre><code>mpf upgrade</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <h2>Features</h2>
+        <ul class="cards">
+          <li class="card">
+            <h3>LuaJIT as the app language</h3>
+            <p>Write your app in LuaJIT. Its FFI calls the C ABI directly — that is the bridge to every native module.</p>
+          </li>
+          <li class="card">
+            <h3>Native modules, first-class</h3>
+            <p>Rust, Go, C and C++ modules live in the same project, whatever the language, behind one C ABI contract. The CLI compiles each module per target and bakes it into your app.</p>
+          </li>
+          <li class="card">
+            <h3>Android first</h3>
+            <p>Android is the first target, then Linux, macOS and Windows behind the same Lua and native code.</p>
+          </li>
+          <li class="card">
+            <h3>Custom dev clients</h3>
+            <p>Hot reload and dev tooling come from the opt-in <code>@mpf/dev-client</code> package — installed as a dev-dependency, stripped from release builds. <code>mpf dev</code> builds your client: your app, your native modules, that package.</p>
+          </li>
+          <li class="card">
+            <h3>Real package system</h3>
+            <p>Packages can contribute Lua modules, native modules, platform glue, CLI plugins and lifecycle hooks. Dev-only packages are removed from release builds.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <h2>Quick start</h2>
+        <div class="code-block">
+          <pre><code>mpf init my-app
+cd my-app
+mpf build android</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a href="https://github.com/Shrawan-13/mpf">github.com/Shrawan-13/mpf</a>
+      <p>Built with the MPF CLI in GitHub Actions</p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var button = document.querySelector('[data-copy-target]');
+      if (!button) return;
+      button.addEventListener('click', function () {
+        var target = document.getElementById(button.getAttribute('data-copy-target'));
+        if (!target) return;
+        var text = target.textContent;
+        function done() {
+          var original = button.textContent;
+          button.textContent = 'Copied';
+          setTimeout(function () { button.textContent = original; }, 2000);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, function () { fallback(); });
+        } else {
+          fallback();
+        }
+        function fallback() {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); done(); } catch (e) { /* ignore */ }
+          document.body.removeChild(ta);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
