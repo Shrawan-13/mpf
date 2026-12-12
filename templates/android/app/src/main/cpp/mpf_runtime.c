@@ -21,13 +21,19 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+/* Lua 5.1-compatible tostring (luaL_tolstring is 5.2+). */
+static const char *mpf_tostring(lua_State *L, int idx) {
+    const char *s = lua_tostring(L, idx);
+    return s ? s : "(value)";
+}
+
 /* print(...) -> logcat, so Lua output is visible via `adb logcat`. */
 static int mpf_print(lua_State *L) {
     int n = lua_gettop(L);
     size_t len = 0;
     int i;
     for (i = 1; i <= n; i++) {
-        const char *s = luaL_tolstring(L, i, NULL);
+        const char *s = mpf_tostring(L, i);
         len += strlen(s) + 1;
         lua_pop(L, 1);
     }
@@ -35,7 +41,7 @@ static int mpf_print(lua_State *L) {
     if (!buf) return 0;
     buf[0] = '\0';
     for (i = 1; i <= n; i++) {
-        const char *s = luaL_tolstring(L, i, NULL);
+        const char *s = mpf_tostring(L, i);
         strcat(buf, s);
         if (i < n) strcat(buf, "\t");
         lua_pop(L, 1);

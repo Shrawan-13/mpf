@@ -17,4 +17,4 @@ set_target_properties(luajit PROPERTIES IMPORTED_LOCATION "${MPF_LUAJIT_LIB}")
 
 add_library(mpf_runtime SHARED mpf_runtime.c)
 target_include_directories(mpf_runtime PRIVATE "${MPF_LUAJIT_SRC}")
-target_link_libraries(mpf_runtime luajit log)
+target_link_libraries(mpf_runtime luajit log dl m)
