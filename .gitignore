@@ -1,0 +1,5 @@
+/target/
+.mpf/
+**/.mpf/
+*.apk
+*.aab

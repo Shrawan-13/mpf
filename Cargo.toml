@@ -1,0 +1,13 @@
+[package]
+name = "mpf-cli"
+version = "0.1.0"
+edition = "2021"
+description = "MPF CLI — LuaJIT-first cross-platform app framework"
+license = "MIT"
+
+[[bin]]
+name = "mpf"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
