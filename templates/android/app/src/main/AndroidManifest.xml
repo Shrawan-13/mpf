@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
+        android:name="dev.mpf.host.MpfApplication"
         android:label="MPF"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity

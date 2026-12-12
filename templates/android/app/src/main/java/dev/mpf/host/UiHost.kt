@@ -104,6 +104,13 @@ class UiHost(context: Context) : FrameLayout(context) {
     }
 
     init {
+        // Belt and braces: MpfApplication normally runs first, but if a
+        // custom Application replaced it, Yoga would fail in <clinit>.
+        try {
+            com.facebook.soloader.SoLoader.init(context, 0)
+        } catch (_: Throwable) {
+            // already initialized (or init race) — factory call will surface real errors
+        }
         addView(contentHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(overlayHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         overlayHost.isClickable = false
