@@ -20,6 +20,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.TextView
+import android.util.Log
 import com.facebook.yoga.YogaAlign
 import com.facebook.yoga.YogaDisplay
 import com.facebook.yoga.YogaEdge
@@ -85,6 +86,22 @@ class UiHost(context: Context) : FrameLayout(context) {
 
     private var framePending = false
     private var fallbackView: TextView? = null
+
+    /** Optional log sink set by the host activity (level, tag, message). */
+    var onLog: ((level: String, tag: String, message: String) -> Unit)? = null
+
+    fun logPrint(level: String, tag: String, message: String) {
+        val prio = when (level) {
+            "error" -> Log.ERROR
+            "warn" -> Log.WARN
+            else -> Log.INFO
+        }
+        Log.println(prio, "MPF-$tag", message)
+        try {
+            onLog?.invoke(level, tag, message)
+        } catch (_: Exception) {
+        }
+    }
 
     init {
         addView(contentHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -210,6 +227,20 @@ class UiHost(context: Context) : FrameLayout(context) {
     }
 
     fun createView(type: String): Int {
+        try {
+            return createViewBody(type)
+        } catch (t: Throwable) {
+            val m = "${t.javaClass.simpleName}: ${t.message ?: "(no message)"}"
+            Log.e("MPF-UiHost", "createView($type) failed: $m", t)
+            try {
+                onLog?.invoke("error", "java", "createView($type): $m")
+            } catch (_: Exception) {
+            }
+            throw t
+        }
+    }
+
+    private fun createViewBody(type: String): Int {
         val id = nextId++
         val node = newNode()
         val view: View

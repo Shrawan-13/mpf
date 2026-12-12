@@ -47,15 +47,53 @@ static jmethodID m_removeChild = NULL;
 static jmethodID m_destroyView = NULL;
 static jmethodID m_applyLayout = NULL;
 static jmethodID m_requestFrame = NULL;
+static jmethodID m_logPrint = NULL; /* optional: UiHost.logPrint(level,tag,msg) */
+
+/* Forward a log line to the Kotlin host (dev server sees it in dev builds). */
+static void host_log(const char *level, const char *tag, const char *msg) {
+    JNIEnv *env = g_env;
+    if (!env || !g_host || !m_logPrint) return;
+    jstring jl = (*env)->NewStringUTF(env, level);
+    jstring jt = (*env)->NewStringUTF(env, tag);
+    jstring jm = (*env)->NewStringUTF(env, msg);
+    (*env)->CallVoidMethod(env, g_host, m_logPrint, jl, jt, jm);
+    (*env)->DeleteLocalRef(env, jl);
+    (*env)->DeleteLocalRef(env, jt);
+    (*env)->DeleteLocalRef(env, jm);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
 
 static void clear_java_exception(lua_State *L, const char *where) {
     JNIEnv *env = g_env;
-    if (env && (*env)->ExceptionCheck(env)) {
-        LOGE("Java exception in %s:", where);
-        (*env)->ExceptionDescribe(env);
-        (*env)->ExceptionClear(env);
-        if (L) luaL_error(L, "MPF host raised a Java exception in %s", where);
+    if (!env || !(*env)->ExceptionCheck(env)) return;
+    jobject ex = (*env)->ExceptionOccurred(env);
+    (*env)->ExceptionDescribe(env); /* full stack to logcat */
+    (*env)->ExceptionClear(env);
+    char msg[1024];
+    msg[0] = '\0';
+    if (ex) {
+        jclass tc = (*env)->FindClass(env, "java/lang/Throwable");
+        jmethodID ts = tc ? (*env)->GetMethodID(env, tc, "toString", "()Ljava/lang/String;") : NULL;
+        if (ts) {
+            jstring js = (jstring)(*env)->CallObjectMethod(env, ex, ts);
+            if (js) {
+                const char *s = (*env)->GetStringUTFChars(env, js, NULL);
+                if (s) {
+                    snprintf(msg, sizeof(msg), "Java exception in %s: %s", where, s);
+                    (*env)->ReleaseStringUTFChars(env, js, s);
+                }
+                (*env)->DeleteLocalRef(env, js);
+            }
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, ex);
     }
+    if (msg[0] == '\0') {
+        snprintf(msg, sizeof(msg), "Java exception in %s", where);
+    }
+    LOGE("%s", msg);
+    host_log("error", "java", msg);
+    if (L) luaL_error(L, "%s", msg);
 }
 
 /* ---------------- Lua <-> host bridge ---------------- */
@@ -173,6 +211,7 @@ static int mpf_print(lua_State *L) {
         if (i < n) strcat(buf, "\t");
     }
     LOGI("%s", buf);
+    host_log("info", "lua", buf);
     free(buf);
     return 0;
 }
@@ -291,6 +330,7 @@ Java_dev_mpf_host_NativeBridge_initHost(JNIEnv *env, jobject thiz, jobject host)
     GET_MID(m_destroyView, "destroyView", "(I)V");
     GET_MID(m_applyLayout, "applyLayout", "(I)V");
     GET_MID(m_requestFrame, "requestFrame", "()V");
+    GET_MID(m_logPrint, "logPrint", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
 #undef GET_MID
     (*env)->DeleteLocalRef(env, cls);
     ensure_state(env);

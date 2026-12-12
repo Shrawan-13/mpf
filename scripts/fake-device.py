@@ -6,6 +6,7 @@ and acks welcome/reload bundles as applied (simulating a successful
 Lua run). Usage: fake-device.py [port] [host]
 """
 import json
+import os
 import socket
 import sys
 
@@ -37,3 +38,8 @@ while True:
         continue
     if msg.get("type") in ("welcome", "reload"):
         send({"type": "applied", "bundleId": msg.get("bundleId"), "ok": True, "error": None})
+        if os.environ.get("FAKE_EMIT_LOGS"):
+            send({"type": "log", "level": "info", "tag": "lua",
+                  "message": "hello from fake lua print"})
+            send({"type": "log", "level": "error", "tag": "java",
+                  "message": "createView(View): IllegalStateException: simulated test exception"})

@@ -54,7 +54,11 @@ android {
 
 dependencies {
     // Yoga layout engine (flexbox) used by the UiHost view group.
-    // Vendored AAR (com.facebook.yoga:yoga:3.2.1) so builds never depend
-    // on Maven Central for it.
+    // Vendored AARs (com.facebook.yoga:yoga:3.2.1 + its runtime dep
+    // com.facebook.soloader:soloader:0.10.5, which loads libyoga.so) so
+    // builds never depend on Maven Central for them. Local file deps
+    // don't resolve POM transitives — that's why soloader is explicit:
+    // without it YogaNative fails with NoClassDefFoundError (SoLoader).
     implementation(files("libs/yoga-3.2.1-debug.aar"))
+    implementation(files("libs/soloader-0.10.5.aar"))
 }

@@ -94,8 +94,8 @@ fn print_help() {
          \x20 mpf build android [--release] [--dev-client] [--dry-run]\n\
          \x20 mpf run android\n\
          \x20 mpf upgrade [--check]      upgrade this CLI to the latest release\n\
-         \x20 mpf dev                    build dev client + start dev server\n\
-         \x20 mpf server [--port N]      dev server only (no build/install)\n\
+         \x20 mpf dev [--log=errors|normal|verbose]\n\
+         \x20 mpf server [--port N] [--log=errors|normal|verbose]\n\
          \x20 mpf --version\n"
     );
 }
@@ -1235,6 +1235,61 @@ mod tests {
 
 const DEV_DEFAULT_PORT: u16 = 8765;
 
+/// Dev-server log verbosity. Default Normal: device logs + errors, no
+/// bundle spam. Errors: only errors. Verbose: everything incl. bundles.
+#[derive(Clone, Copy, PartialEq)]
+enum LogMode {
+    Errors,
+    Normal,
+    Verbose,
+}
+
+fn parse_log_value(v: &str) -> LogMode {
+    match v {
+        "errors" | "error" => LogMode::Errors,
+        "verbose" | "debug" => LogMode::Verbose,
+        _ => LogMode::Normal,
+    }
+}
+
+fn parse_log_mode(args: &[String]) -> LogMode {
+    let mut mode = LogMode::Normal;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--verbose" {
+            mode = LogMode::Verbose;
+        } else if a == "--quiet" {
+            mode = LogMode::Errors;
+        } else if a == "--log" {
+            if let Some(v) = args.get(i + 1) {
+                mode = parse_log_value(v);
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("--log=") {
+            mode = parse_log_value(v);
+        }
+        i += 1;
+    }
+    mode
+}
+
+fn log_enabled(mode: LogMode, level: &str) -> bool {
+    match mode {
+        LogMode::Errors => level == "error",
+        LogMode::Normal => level != "debug",
+        LogMode::Verbose => true,
+    }
+}
+
+fn log_mode_name(mode: LogMode) -> &'static str {
+    match mode {
+        LogMode::Errors => "errors",
+        LogMode::Normal => "normal",
+        LogMode::Verbose => "verbose",
+    }
+}
+
 /// Embedded runtime lua files keyed by bundle path ("mpf/ui.lua", ...).
 fn embedded_runtime_files() -> BTreeMap<String, String> {
     fn walk(dir: &Dir, prefix: &str, out: &mut BTreeMap<String, String>) {
@@ -1436,6 +1491,7 @@ fn dev_client_thread(
     entry: String,
     app_name: String,
     app_id: String,
+    log_mode: LogMode,
 ) {
     let peer = stream
         .peer_addr()
@@ -1462,8 +1518,10 @@ fn dev_client_thread(
             "hello" => {
                 let project = json_string_value(&line, "project").unwrap_or_else(|| "?".into());
                 let proto = json_u64_value(&line, "protocol").unwrap_or(0);
-                println!("[dev] {peer} connected (project: {project}, protocol: {proto})");
-                if proto != 1 {
+                if log_enabled(log_mode, "info") {
+                    println!("[dev] {peer} connected (project: {project}, protocol: {proto})");
+                }
+                if proto != 1 && log_enabled(log_mode, "warn") {
                     println!("[dev] warning: unexpected protocol {proto}, expected 1");
                 }
                 let snapshot = files.lock().unwrap().clone();
@@ -1481,27 +1539,49 @@ fn dev_client_thread(
                 {
                     break;
                 }
-                println!(
-                    "[dev] sent welcome bundle #{} ({} lua file(s))",
-                    bundle_id.load(Ordering::SeqCst),
-                    snapshot.len()
-                );
+                if log_enabled(log_mode, "debug") {
+                    println!(
+                        "[dev] sent welcome bundle #{} ({} lua file(s))",
+                        bundle_id.load(Ordering::SeqCst),
+                        snapshot.len()
+                    );
+                }
             }
             "applied" => {
                 let id = json_u64_value(&line, "bundleId").unwrap_or(0);
                 let ok = line.contains("\"ok\":true") || line.contains("\"ok\": true");
                 if ok {
-                    println!("[dev] device applied bundle #{id} OK");
+                    if log_enabled(log_mode, "debug") {
+                        println!("[dev] device applied bundle #{id} OK");
+                    }
                 } else {
                     let err = json_string_value(&line, "error")
                         .unwrap_or_else(|| "(no error detail)".into());
-                    println!("[dev] device reported ERROR on bundle #{id}: {err}");
+                    println!("[error] bundle #{id} failed: {err}");
                 }
             }
-            other => println!("[dev] {peer} sent unknown message type '{other}'"),
+            "log" => {
+                let level = json_string_value(&line, "level").unwrap_or_else(|| "info".into());
+                let tag = json_string_value(&line, "tag").unwrap_or_else(|| "app".into());
+                let message = json_string_value(&line, "message").unwrap_or_else(|| line.clone());
+                if log_enabled(log_mode, &level) {
+                    match level.as_str() {
+                        "error" => println!("[error][{tag}] {message}"),
+                        "warn" => println!("[warn][{tag}] {message}"),
+                        _ => println!("[{tag}] {message}"),
+                    }
+                }
+            }
+            other => {
+                if log_enabled(log_mode, "debug") {
+                    println!("[dev] {peer} sent unknown message type '{other}'");
+                }
+            }
         }
     }
-    println!("[dev] {peer} disconnected");
+    if log_enabled(log_mode, "info") {
+        println!("[dev] {peer} disconnected");
+    }
 }
 
 fn dev_watcher_thread(
@@ -1512,6 +1592,7 @@ fn dev_watcher_thread(
     entry: String,
     app_name: String,
     app_id: String,
+    log_mode: LogMode,
 ) {
     loop {
         thread::sleep(Duration::from_millis(400));
@@ -1523,9 +1604,17 @@ fn dev_watcher_thread(
         if !changed {
             continue;
         }
-        // debounce: let the editor finish writing
-        thread::sleep(Duration::from_millis(300));
-        let current = collect_lua_files(&root);
+        // debounce until stable: editors often write in bursts/renames,
+        // and re-sending half-written states spams bundle increments.
+        let mut current = collect_lua_files(&root);
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(250));
+            let next = collect_lua_files(&root);
+            if next == current {
+                break;
+            }
+            current = next;
+        }
 
         let (diff, deleted): (BTreeMap<String, String>, Vec<String>) = {
             let guard = files.lock().unwrap();
@@ -1549,11 +1638,13 @@ fn dev_watcher_thread(
             *guard = current.clone();
         }
         let id = bundle_id.fetch_add(1, Ordering::SeqCst) + 1;
-        println!(
-            "[dev] bundle #{id}: {} changed, {} deleted -> reloading connected device(s)",
-            diff.len(),
-            deleted.len()
-        );
+        if log_enabled(log_mode, "debug") {
+            println!(
+                "[dev] bundle #{id}: {} changed, {} deleted -> reloading connected device(s)",
+                diff.len(),
+                deleted.len()
+            );
+        }
         let msg = bundle_message("reload", id, &entry, &diff, &deleted, &app_name, &app_id);
         broadcast(&clients, &msg);
     }
@@ -1572,6 +1663,7 @@ fn cmd_dev(args: &[String]) -> i32 {
     }
 
     let skip_build = args.iter().any(|a| a == "--skip-build");
+    let log_mode = parse_log_mode(args);
     let mut port: u16 = DEV_DEFAULT_PORT;
     let mut i = 0;
     while i < args.len() {
@@ -1611,7 +1703,7 @@ fn cmd_dev(args: &[String]) -> i32 {
         }
     }
 
-    run_dev_server(&root, &info, &entry, port)
+    run_dev_server(&root, &info, &entry, port, log_mode)
 }
 
 /// Parse `--port N` from dev/server args.
@@ -1644,14 +1736,15 @@ fn cmd_server(args: &[String]) -> i32 {
         return 1;
     }
     let port = parse_dev_port(args);
+    let log_mode = parse_log_mode(args);
     let info = app_info(&root);
     let entry =
         toml_value(&manifest.text, "app", "entry").unwrap_or_else(|| "main.lua".to_string());
     println!("[server] dev server only (no build/install). Ctrl-C to stop.\n");
-    run_dev_server(&root, &info, &entry, port)
+    run_dev_server(&root, &info, &entry, port, log_mode)
 }
 
-fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
+fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16, log_mode: LogMode) -> i32 {
     let files = Arc::new(Mutex::new(collect_lua_files(root)));
     let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
     let bundle_id = Arc::new(AtomicU64::new(1));
@@ -1672,6 +1765,7 @@ fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
             watcher_entry,
             watcher_app_name,
             watcher_app_id,
+            log_mode,
         )
     });
 
@@ -1688,8 +1782,9 @@ fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
     setup_adb_reverse(port);
 
     println!(
-        "\n[dev] MPF dev server for '{}' listening on port {port}",
-        info.name
+        "\n[dev] MPF dev server for '{}' listening on port {port} (log mode: {})",
+        info.name,
+        log_mode_name(log_mode)
     );
     println!("[dev] USB/emulator: in the dev client dial 127.0.0.1:{port} (adb reverse)");
     println!(
@@ -1720,7 +1815,7 @@ fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
                 let e = entry.to_string();
                 let an = info.name.clone();
                 let ai = info.id.clone();
-                thread::spawn(move || dev_client_thread(s, c, f, b, e, an, ai));
+                thread::spawn(move || dev_client_thread(s, c, f, b, e, an, ai, log_mode));
             }
             Err(e) => eprintln!("[dev] accept error: {e}"),
         }

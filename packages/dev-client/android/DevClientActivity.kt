@@ -336,6 +336,11 @@ class DevClientActivity : Activity() {
             toggleDevMenu()
             true
         }
+        // Lua print() and Java exceptions flow: launcher log + dev server.
+        uiHost.onLog = { level, tag, message ->
+            log("[$tag] $message")
+            sendLog(level, tag, message)
+        }
         resultContainer.addView(
             uiHost,
             FrameLayout.LayoutParams(
@@ -795,6 +800,21 @@ class DevClientActivity : Activity() {
 
     private fun isSafeRelPath(rel: String): Boolean =
         rel.endsWith(".lua") && !rel.contains("..") && !rel.startsWith("/")
+
+    private fun sendLog(level: String, tag: String, message: String) {
+        val w = writer ?: return
+        try {
+            w.println(
+                JSONObject()
+                    .put("type", "log")
+                    .put("level", level)
+                    .put("tag", tag)
+                    .put("message", message)
+                    .toString(),
+            )
+        } catch (_: Exception) {
+        }
+    }
 
     private fun sendApplied(bundleId: Long, ok: Boolean, error: String?) {
         val msg = JSONObject()
