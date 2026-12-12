@@ -54,5 +54,7 @@ android {
 
 dependencies {
     // Yoga layout engine (flexbox) used by the UiHost view group.
-    implementation("com.facebook.yoga:yoga:3.2.1")
+    // Vendored AAR (com.facebook.yoga:yoga:3.2.1) so builds never depend
+    // on Maven Central for it.
+    implementation(files("libs/yoga-3.2.1-debug.aar"))
 }
