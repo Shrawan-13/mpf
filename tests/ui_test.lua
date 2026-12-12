@@ -21,11 +21,23 @@ _G.MPF_HOST = {
     views[id].props["__handler_" .. ev] = true
   end,
   appendChild = function(p, c)
+    if p == 0 then
+      _G.__test_roots = _G.__test_roots or {}
+      table.insert(_G.__test_roots, c)
+      return
+    end
     assert(views[p], "appendChild bad parent " .. tostring(p))
     table.insert(views[p].children, c)
     views[c].parent = p
   end,
   removeChild = function(p, c)
+    if p == 0 then
+      local roots = _G.__test_roots or {}
+      for i, ch in ipairs(roots) do
+        if ch == c then table.remove(roots, i) break end
+      end
+      return
+    end
     if not views[p] then return end
     for i, ch in ipairs(views[p].children) do
       if ch == c then table.remove(views[p].children, i) break end
@@ -59,6 +71,8 @@ local function Counter()
 end
 
 ui.render(ui.h(Counter))
+assert(_G.__test_roots and #_G.__test_roots == 1,
+  "root view must be appended to host parent 0")
 local texts = findAll("Text")
 assert(#texts == 1 and textOf(texts[1]) == "Count 0", "initial text wrong: " .. tostring(textOf(texts[1])))
 local buttons = findAll("Button")

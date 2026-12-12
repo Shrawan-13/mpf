@@ -440,6 +440,7 @@ end
 
 local rootElement = nil
 local rootInstance = nil
+local rootHostId = nil
 local rendering = false
 local renderPending = false
 
@@ -461,7 +462,15 @@ renderRoot = function()
   end
   runEffects()
   local rid = hostIdOf(rootInstance)
-  if rid then HOST.applyLayout(rid) end
+  if rid then
+    -- attach the root view to the host's full-screen container (parent 0)
+    if rid ~= rootHostId then
+      if rootHostId then HOST.removeChild(0, rootHostId) end
+      HOST.appendChild(0, rid)
+      rootHostId = rid
+    end
+    HOST.applyLayout(rid)
+  end
   if renderPending then
     renderPending = false
     renderRoot()
