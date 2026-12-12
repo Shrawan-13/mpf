@@ -41,6 +41,7 @@ local function isElement(v)
 end
 
 local function flattenChildrenInto(out, c)
+  if c == nil then return end
   if type(c) == "table" and not isElement(c) and #c > 0 then
     -- array of children passed as a single argument: splice it in
     for _, cc in ipairs(c) do flattenChildrenInto(out, cc) end
@@ -50,14 +51,19 @@ local function flattenChildrenInto(out, c)
 end
 
 function M.h(type_, props, ...)
+  -- Count varargs explicitly: children may contain nil holes (e.g. a
+  -- conditionally-nil Modal before a Sheet sibling). `#`/`ipairs` would
+  -- silently truncate at the first nil.
+  local n = select("#", ...)
   local children = { ... }
   -- allow h(type, child...) with props omitted
   if type(props) ~= "table" or isElement(props) then
     table.insert(children, 1, props)
+    n = n + 1
     props = {}
   end
   local flat = {}
-  for _, c in ipairs(children) do flattenChildrenInto(flat, c) end
+  for i = 1, n do flattenChildrenInto(flat, children[i]) end
   return {
     __mpf_element = true,
     type = type_,
@@ -567,26 +573,32 @@ function M.Button(props)
   return M.h("Button", p)
 end
 
-function M.Modal(props)
+-- Modal/Sheet accept children either via h(ui.Modal, props, ...) (props.children)
+-- or by direct call ui.Modal(props, ...) (varargs) — support both.
+function M.Modal(props, ...)
   if not props.visible then return nil end
+  local kids = props.children
+  if kids == nil then kids = { ... } end
   local p = {
     visible = true,
     animationType = props.animationType,
     onRequestClose = props.onRequestClose,
     style = props.style,
   }
-  return M.h("Modal", p, props.children)
+  return M.h("Modal", p, kids)
 end
 
-function M.Sheet(props)
+function M.Sheet(props, ...)
   if not props.visible then return nil end
+  local kids = props.children
+  if kids == nil then kids = { ... } end
   local p = {
     visible = true,
     animationType = props.animationType or "slide",
     onRequestClose = props.onRequestClose,
     style = props.style,
   }
-  return M.h("Sheet", p, props.children)
+  return M.h("Sheet", p, kids)
 end
 
 -- Stack navigator: screens = {name = componentFn}; current screen gets
