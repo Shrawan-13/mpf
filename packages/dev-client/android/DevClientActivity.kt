@@ -5,15 +5,19 @@ import android.app.Activity
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import dev.mpf.host.NativeBridge
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,13 +38,14 @@ import kotlin.concurrent.thread
 /**
  * @mpf/dev-client home screen (package-provided, NOT core host code).
  *
- * Expo-Dev-Client-style launcher:
- *  - shows previous dev-server connections (persisted on device), with
- *    the app name fetched from the server and last-connected time;
- *    tap a row to reconnect, Remove to forget it;
+ * Expo-Dev-Client-style launcher with a lightweight dependency-free UI:
+ *  - previous dev-server connections (persisted), app name fetched from
+ *    the server, last-connected time; tap to reconnect, Remove to forget;
  *  - manual host/port connect + QR scan pairing;
- *  - on a successful bundle, swaps to the full-screen app view; the
- *    "Dev home" button returns here without disconnecting.
+ *  - on a successful bundle the app takes the FULL screen — dev controls
+ *    are hidden; long-press the app to surface the slim dev bar
+ *    (Dev home / Disconnect);
+ *  - safe-area insets applied on the root (edge-to-edge ready).
  *
  * Protocol v1 (newline-delimited JSON over TCP):
  *   client -> server: {"type":"hello","protocol":1,"clientVersion":"..." ,...}
@@ -66,6 +71,7 @@ class DevClientActivity : Activity() {
     private lateinit var portInput: EditText
     private lateinit var connectButton: Button
     private lateinit var resultContainer: LinearLayout
+    private lateinit var devBar: LinearLayout
     private lateinit var resultTitle: TextView
     private lateinit var resultView: TextView
 
@@ -76,13 +82,88 @@ class DevClientActivity : Activity() {
     @Volatile private var currentHost: String = ""
     @Volatile private var currentPort: Int = 8765
     @Volatile private var currentAppName: String = ""
+    @Volatile private var hintShown = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("mpf_devclient", MODE_PRIVATE)
         buildUi()
         renderRecents()
-        log("Tip: USB works everywhere (adb reverse). Wi-Fi needs both devices on the same LAN.")
+        log("USB works everywhere (adb reverse). Wi-Fi needs both devices on the same LAN.")
+    }
+
+    // ---------------- styling helpers (framework-only, no deps) ----------------
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun roundedFill(colorHex: String, radiusDp: Int, strokeHex: String? = null): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.parseColor(colorHex))
+            if (strokeHex != null) setStroke(dp(1), Color.parseColor(strokeHex))
+        }
+    }
+
+    /** Base padding + system-bar insets (safe area), edge-to-edge safe. */
+    private fun applySafeArea(root: View) {
+        val baseL = dp(20); val baseT = dp(16); val baseR = dp(20); val baseB = dp(16)
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val sys = insets.getInsets(WindowInsets.Type.systemBars())
+                v.setPadding(baseL + sys.left, baseT + sys.top, baseR + sys.right, baseB + sys.bottom)
+                insets
+            }
+            root.requestApplyInsets()
+        } else {
+            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            val statusBar = if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
+            root.setPadding(baseL, baseT + statusBar, baseR, baseB)
+        }
+    }
+
+    private fun primaryButton(text: String): Button {
+        val b = Button(this)
+        b.text = text
+        b.textSize = 16f
+        b.setTextColor(Color.parseColor("#0B0F14"))
+        b.background = roundedFill("#3ECF8E", 14)
+        b.isAllCaps = false
+        return b
+    }
+
+    private fun ghostButton(text: String, colorHex: String = "#3ECF8E"): Button {
+        val b = Button(this)
+        b.text = text
+        b.textSize = 14f
+        b.setTextColor(Color.parseColor(colorHex))
+        b.background = roundedFill("#141920", 14, "#2A323D")
+        b.isAllCaps = false
+        return b
+    }
+
+    private fun field(hint: String, value: String): EditText {
+        val e = EditText(this)
+        e.hint = hint
+        e.setText(value)
+        e.textSize = 16f
+        e.setTextColor(Color.parseColor("#F2F4F7"))
+        e.setHintTextColor(Color.parseColor("#6B7686"))
+        e.background = roundedFill("#171C23", 14, "#262E39")
+        e.setPadding(dp(14), dp(10), dp(14), dp(10))
+        e.isSingleLine = true
+        return e
+    }
+
+    private fun sectionLabel(text: String): TextView {
+        val t = TextView(this)
+        t.text = text
+        t.textSize = 12f
+        t.setTextColor(Color.parseColor("#8A94A6"))
+        t.setTypeface(t.typeface, android.graphics.Typeface.BOLD)
+        if (Build.VERSION.SDK_INT >= 21) t.letterSpacing = 0.12f
+        t.setPadding(0, dp(22), 0, dp(10))
+        return t
     }
 
     // ---------------- UI ----------------
@@ -90,52 +171,51 @@ class DevClientActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        val pad = 40
-        root.setPadding(pad, pad, pad, pad)
+        root.setBackgroundColor(Color.parseColor("#0F1216"))
 
         val title = TextView(this)
         title.text = "MPF Dev Client"
         title.textSize = 26f
+        title.setTextColor(Color.parseColor("#F2F4F7"))
+        title.setTypeface(title.typeface, android.graphics.Typeface.BOLD)
         root.addView(title)
 
         statusView = TextView(this)
         statusView.text = "disconnected"
-        statusView.setPadding(0, 8, 0, 16)
+        statusView.textSize = 13f
+        statusView.setTextColor(Color.parseColor("#3ECF8E"))
+        statusView.background = roundedFill("#141920", 999, "#262E39")
+        statusView.setPadding(dp(12), dp(6), dp(12), dp(6))
+        val statusParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        statusParams.topMargin = dp(10)
+        statusView.layoutParams = statusParams
         root.addView(statusView)
 
         // ---- home (launcher) ----
         homeContainer = LinearLayout(this)
         homeContainer.orientation = LinearLayout.VERTICAL
 
-        val recentsHeader = TextView(this)
-        recentsHeader.text = "Previous connections"
-        recentsHeader.textSize = 18f
-        homeContainer.addView(recentsHeader)
+        homeContainer.addView(sectionLabel("PREVIOUS CONNECTIONS"))
 
         recentsView = LinearLayout(this)
         recentsView.orientation = LinearLayout.VERTICAL
-        recentsView.setPadding(0, 12, 0, 24)
         homeContainer.addView(recentsView)
 
-        val manualHeader = TextView(this)
-        manualHeader.text = "Connect to a dev server"
-        manualHeader.textSize = 18f
-        homeContainer.addView(manualHeader)
+        homeContainer.addView(sectionLabel("CONNECT TO A DEV SERVER"))
 
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
-        hostInput = EditText(this)
-        hostInput.setText("127.0.0.1")
-        hostInput.hint = "host / IP"
-        portInput = EditText(this)
-        portInput.setText("8765")
-        portInput.hint = "port"
-        row.addView(hostInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(portInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.4f))
+        hostInput = field("host / IP", "127.0.0.1")
+        portInput = field("port", "8765")
+        row.addView(hostInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(10)
+        })
+        row.addView(portInput, LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT))
         homeContainer.addView(row)
 
-        connectButton = Button(this)
-        connectButton.text = "Connect"
+        connectButton = primaryButton("Connect")
         connectButton.setOnClickListener {
             if (socket != null) {
                 disconnect()
@@ -146,22 +226,31 @@ class DevClientActivity : Activity() {
                 )
             }
         }
+        val connectParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+        )
+        connectParams.topMargin = dp(12)
+        connectButton.layoutParams = connectParams
         homeContainer.addView(connectButton)
 
-        val scanButton = Button(this)
-        scanButton.text = "Scan QR code"
+        val scanButton = ghostButton("Scan QR code")
         scanButton.setOnClickListener { onScanClicked() }
+        val scanParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
+        )
+        scanParams.topMargin = dp(10)
+        scanButton.layoutParams = scanParams
         homeContainer.addView(scanButton)
 
-        val logHeader = TextView(this)
-        logHeader.text = "Log"
-        logHeader.textSize = 16f
-        logHeader.setPadding(0, 32, 0, 0)
-        homeContainer.addView(logHeader)
+        homeContainer.addView(sectionLabel("LOG"))
 
         val logScroll = ScrollView(this)
+        logScroll.background = roundedFill("#12161C", 14, "#20262F")
         logView = TextView(this)
         logView.textSize = 12f
+        logView.setTextColor(Color.parseColor("#9AA3B2"))
+        logView.typeface = android.graphics.Typeface.MONOSPACE
+        logView.setPadding(dp(12), dp(10), dp(12), dp(10))
         logScroll.addView(logView)
         homeContainer.addView(
             logScroll,
@@ -171,44 +260,61 @@ class DevClientActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
 
-        // ---- app/result view ----
+        // ---- app/result view: clean full screen, dev bar hidden ----
         resultContainer = LinearLayout(this)
         resultContainer.orientation = LinearLayout.VERTICAL
         resultContainer.visibility = View.GONE
 
-        resultTitle = TextView(this)
-        resultTitle.textSize = 20f
-        resultContainer.addView(resultTitle)
+        devBar = LinearLayout(this)
+        devBar.orientation = LinearLayout.HORIZONTAL
+        devBar.visibility = View.GONE
+        devBar.background = roundedFill("#171C23", 14, "#262E39")
+        devBar.setPadding(dp(14), dp(8), dp(8), dp(8))
+        devBar.gravity = android.view.Gravity.CENTER_VERTICAL
 
-        val backRow = LinearLayout(this)
-        backRow.orientation = LinearLayout.HORIZONTAL
-        val homeButton = Button(this)
-        homeButton.text = "Dev home"
+        resultTitle = TextView(this)
+        resultTitle.textSize = 15f
+        resultTitle.setTextColor(Color.parseColor("#F2F4F7"))
+        resultTitle.setTypeface(resultTitle.typeface, android.graphics.Typeface.BOLD)
+        devBar.addView(resultTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val homeButton = ghostButton("Dev home")
         homeButton.setOnClickListener { showHome() }
-        val disconnectButton = Button(this)
-        disconnectButton.text = "Disconnect"
+        devBar.addView(homeButton)
+
+        val disconnectButton = ghostButton("Disconnect", "#FF7A72")
         disconnectButton.setOnClickListener {
             disconnect()
             showHome()
         }
-        backRow.addView(homeButton)
-        backRow.addView(disconnectButton)
-        resultContainer.addView(backRow)
+        devBar.addView(disconnectButton)
+
+        resultContainer.addView(devBar)
 
         resultView = TextView(this)
         resultView.textSize = 20f
-        resultView.setPadding(0, 40, 0, 0)
-        resultContainer.addView(resultView)
+        resultView.setTextColor(Color.parseColor("#F2F4F7"))
+        resultView.setPadding(0, dp(24), 0, 0)
+        // Dev controls are hidden while the app is on screen; long-press reveals them.
+        resultView.setOnLongClickListener {
+            devBar.visibility = if (devBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            true
+        }
+        resultContainer.addView(resultView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        ))
 
         root.addView(resultContainer, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
 
         setContentView(root)
+        applySafeArea(root)
     }
 
     private fun showHome() {
         resultContainer.visibility = View.GONE
+        devBar.visibility = View.GONE
         homeContainer.visibility = View.VISIBLE
         renderRecents()
     }
@@ -264,8 +370,7 @@ class DevClientActivity : Activity() {
         } else {
             list.add(0, Recent(host, port, appName, System.currentTimeMillis()))
         }
-        val sorted = list.sortedByDescending { it.lastConnected }
-        saveRecents(sorted)
+        saveRecents(list.sortedByDescending { it.lastConnected })
         runOnUiThread { renderRecents() }
     }
 
@@ -278,30 +383,44 @@ class DevClientActivity : Activity() {
             empty.text = "No previous connections yet.\n" +
                 "Start a dev server (`mpf dev` or `mpf server`), then connect below — " +
                 "it will show up here next time."
-            empty.setPadding(0, 8, 0, 8)
+            empty.textSize = 14f
+            empty.setTextColor(Color.parseColor("#8A94A6"))
+            empty.setPadding(dp(4), dp(4), dp(4), dp(4))
             recentsView.addView(empty)
             return
         }
         for (r in list) {
             val row = LinearLayout(this)
             row.orientation = LinearLayout.HORIZONTAL
-            row.setPadding(0, 14, 0, 14)
+            row.gravity = android.view.Gravity.CENTER_VERTICAL
+            row.background = roundedFill("#171C23", 16, "#262E39")
+            row.setPadding(dp(16), dp(12), dp(8), dp(12))
             row.isClickable = true
+            val rowParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            rowParams.bottomMargin = dp(10)
 
             val textCol = LinearLayout(this)
             textCol.orientation = LinearLayout.VERTICAL
             val nameView = TextView(this)
             nameView.text = r.appName.ifBlank { "Dev server" }
             nameView.textSize = 17f
+            nameView.setTextColor(Color.parseColor("#F2F4F7"))
+            nameView.setTypeface(nameView.typeface, android.graphics.Typeface.BOLD)
             val subView = TextView(this)
             subView.text = "${r.host}:${r.port}  ·  ${relativeTime(r.lastConnected)}"
             subView.textSize = 13f
+            subView.setTextColor(Color.parseColor("#8A94A6"))
             textCol.addView(nameView)
             textCol.addView(subView)
             row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-            val remove = Button(this)
+            val remove = TextView(this)
             remove.text = "Remove"
+            remove.textSize = 13f
+            remove.setTextColor(Color.parseColor("#FF7A72"))
+            remove.setPadding(dp(12), dp(10), dp(12), dp(10))
             remove.setOnClickListener {
                 val updated = loadRecents().filterNot { it.host == r.host && it.port == r.port }
                 saveRecents(updated)
@@ -319,7 +438,7 @@ class DevClientActivity : Activity() {
                     log("already connected — disconnect first")
                 }
             }
-            recentsView.addView(row)
+            recentsView.addView(row, rowParams)
         }
     }
 
@@ -378,7 +497,6 @@ class DevClientActivity : Activity() {
         connect(host, port ?: 8765)
     }
 
-    /** Accepts JSON {"host":..,"port":..}, "host:port", a URL, or a bare host. */
     private fun parsePairingText(text: String): Pair<String?, Int?> {
         try {
             val o = JSONObject(text)
@@ -398,13 +516,11 @@ class DevClientActivity : Activity() {
     private fun connect(host: String, port: Int) {
         currentHost = host
         currentPort = port
-        setStatus("connecting to $host:$port ...")
+        setStatus("connecting to $host:$port …")
         connectButton.isEnabled = false
         thread(name = "mpf-dev-socket") {
             try {
                 val s = Socket()
-                // 5s timeout: an unreachable Wi-Fi host must fail fast
-                // with a useful message instead of hanging.
                 s.connect(InetSocketAddress(host, port), 5000)
                 socket = s
                 val w = PrintWriter(s.getOutputStream(), true)
@@ -412,7 +528,7 @@ class DevClientActivity : Activity() {
                 val hello = JSONObject()
                     .put("type", "hello")
                     .put("protocol", 1)
-                    .put("clientVersion", "0.4.0")
+                    .put("clientVersion", "0.4.2")
                     .put("project", applicationInfo.loadLabel(packageManager).toString())
                 w.println(hello.toString())
                 runOnUiThread {
@@ -489,7 +605,6 @@ class DevClientActivity : Activity() {
 
         if (appName.isNotBlank()) {
             currentAppName = appName
-            // fetched from the server — this is what previous connections show
             upsertRecent(currentHost, currentPort, appName)
         }
 
@@ -521,17 +636,23 @@ class DevClientActivity : Activity() {
             val result = NativeBridge.runLuaFile(entryFile.absolutePath)
             if (result.startsWith("MPF:")) {
                 sendApplied(bundleId, false, result)
+                devBar.visibility = View.VISIBLE
                 setStatus("error in bundle #$bundleId (showing last good)")
                 log(result)
                 log("fix the Lua and save — reload is automatic")
             } else {
                 resultView.text = result
-                val shownName = currentAppName.ifBlank { entry }
-                resultTitle.text = shownName
+                resultTitle.text = currentAppName.ifBlank { entry }
                 sendApplied(bundleId, true, null)
                 setStatus("bundle #$bundleId applied · $currentHost:$currentPort")
-                log("applied bundle #$bundleId ($shownName)")
+                log("applied bundle #$bundleId")
                 showResult()
+                if (!hintShown) {
+                    hintShown = true
+                    Toast.makeText(
+                        this, "Long-press the app for dev options", Toast.LENGTH_SHORT,
+                    ).show()
+                }
             }
         }
     }

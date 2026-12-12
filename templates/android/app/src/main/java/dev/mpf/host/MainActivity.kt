@@ -1,7 +1,9 @@
 package dev.mpf.host
 
 import android.app.Activity
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowInsets
 import android.widget.TextView
 
 /**
@@ -58,7 +60,22 @@ class MainActivity : Activity() {
         val view = TextView(this)
         view.text = text
         view.textSize = 20f
-        view.setPadding(48, 96, 48, 48)
+        val d = resources.displayMetrics.density
+        val baseL = (24 * d).toInt()
+        val baseT = (24 * d).toInt()
+        val baseR = (24 * d).toInt()
+        val baseB = (24 * d).toInt()
+        view.setPadding(baseL, baseT, baseR, baseB)
+        // Safe area: pad inside the system bars (edge-to-edge on API 30+ /
+        // targetSdk 35). Falls back to base padding on older APIs.
+        if (Build.VERSION.SDK_INT >= 30) {
+            view.setOnApplyWindowInsetsListener { v, insets ->
+                val sys = insets.getInsets(WindowInsets.Type.systemBars())
+                v.setPadding(baseL + sys.left, baseT + sys.top, baseR + sys.right, baseB + sys.bottom)
+                insets
+            }
+            view.requestApplyInsets()
+        }
         setContentView(view)
     }
 }
