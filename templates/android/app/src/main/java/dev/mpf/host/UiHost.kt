@@ -869,6 +869,12 @@ class UiHost(context: Context) : FrameLayout(context) {
             if (iw <= 0) continue
             n.calculateLayout(iw / d, Float.NaN)
             Log.i("MPF-Scroll", "after calc layoutHeight=${n.layoutHeight}")
+            inner.measure(
+                MeasureSpec.makeMeasureSpec(iw, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(
+                    (n.layoutHeight * d).roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY,
+                ),
+            )
             applyFrames(inner, n)
             inner.requestLayout()
         }
@@ -882,8 +888,18 @@ class UiHost(context: Context) : FrameLayout(context) {
             if (cw <= 0 || ch <= 0) continue
             if (content.wrapHeight) {
                 mn.calculateLayout(cw / d, Float.NaN)
+                content.measure(
+                    MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(
+                        (mn.layoutHeight * d).roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY,
+                    ),
+                )
             } else {
                 mn.calculateLayout(cw / d, ch / d)
+                content.measure(
+                    MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY),
+                )
             }
             applyFrames(content, mn)
         }
@@ -896,11 +912,16 @@ class UiHost(context: Context) : FrameLayout(context) {
             val child = group.getChildAt(i) ?: continue
             val l = (childNode.layoutX * d).roundToInt()
             val t = (childNode.layoutY * d).roundToInt()
-            child.layout(
-                l, t,
-                l + (childNode.layoutWidth * d).roundToInt(),
-                t + (childNode.layoutHeight * d).roundToInt(),
+            val cw = (childNode.layoutWidth * d).roundToInt().coerceAtLeast(0)
+            val ch = (childNode.layoutHeight * d).roundToInt().coerceAtLeast(0)
+            // RN's UIManager measures every shadow view before laying it
+            // out; without this, containers like ScrollView never measure
+            // their (Yoga) children and their content collapses to 0.
+            child.measure(
+                MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY),
             )
+            child.layout(l, t, l + cw, t + ch)
             if (child is YogaViewGroup) {
                 applyFrames(child, childNode)
             }
