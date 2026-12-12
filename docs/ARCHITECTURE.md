@@ -67,6 +67,17 @@ future steps don't re-litigate them.
   no silent injection.
 - Handshake: client reports project id + native module hashes; server
   verifies against expected and triggers a client rebuild on mismatch.
+- **Status (0.3.0): implemented.** `mpf dev` (gated on the dev-dependency;
+  `--skip-build` for server-only) builds/installs the custom client,
+  sets `adb reverse`, and serves newline-JSON over TCP (8765): `hello` →
+  `welcome` (full Lua bundle) → `reload` (changed files, watcher polled
+  at 400ms + debounce) → client `applied` ack. The package activity
+  writes bundles to `filesDir/bundle`, runs the entry via
+  `NativeBridge.runLuaFile` (with `package.path` so multi-file `require`
+  works), and keeps the last good screen on Lua errors. First-party
+  package sources are embedded in the CLI until the registry lands.
+  Not yet: native-change rebuild loop inside `mpf dev`, asset push,
+  QR/mDNS discovery (manual IP), debugger/REPL channels.
 
 ## 5. Builds happen in CI, driven by the released CLI
 
