@@ -781,11 +781,23 @@ fn apply_dev_client(staged: &Path) -> Result<(), String> {
     let text = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
     let mut text = text.replace(
         "<application\n",
-        "<uses-permission android:name=\"android.permission.INTERNET\" />\n\n    <application\n",
+        "<uses-permission android:name=\"android.permission.INTERNET\" />\n    <uses-permission android:name=\"android.permission.CAMERA\" />\n    <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />\n\n    <application\n",
     );
-    let activity = "        <activity\n            android:name=\"dev.mpf.devclient.DevClientActivity\"\n            android:exported=\"false\" />\n    </application>";
+    let activity = "        <activity\n            android:name=\"dev.mpf.devclient.DevClientActivity\"\n            android:exported=\"false\" />\n        <activity\n            android:name=\"dev.mpf.devclient.QrScannerActivity\"\n            android:exported=\"false\" />\n    </application>";
     text = text.replace("</application>", activity);
     fs::write(&manifest_path, text).map_err(|e| e.to_string())?;
+
+    // QR decoding dependency, dev-client builds only.
+    let gradle_path = staged.join("app/build.gradle.kts");
+    let gradle = fs::read_to_string(&gradle_path).map_err(|e| e.to_string())?;
+    if !gradle.contains("com.google.zxing") {
+        let patched = gradle.replacen(
+            "dependencies {\n",
+            "dependencies {\n    implementation(\"com.google.zxing:core:3.5.3\")\n",
+            1,
+        );
+        fs::write(&gradle_path, patched).map_err(|e| e.to_string())?;
+    }
     println!("dev-client: @mpf/dev-client package applied to staged host");
     Ok(())
 }
@@ -1274,13 +1286,17 @@ fn bundle_message(
     entry: &str,
     files: &BTreeMap<String, String>,
     deleted: &[String],
+    app_name: &str,
+    app_id: &str,
 ) -> String {
     let deleted_json: Vec<String> = deleted
         .iter()
         .map(|d| format!("\"{}\"", json_escape(d)))
         .collect();
     format!(
-        "{{\"type\":\"{kind}\",\"bundleId\":{bundle_id},\"entry\":\"{}\",\"files\":{},\"deleted\":[{}]}}",
+        "{{\"type\":\"{kind}\",\"bundleId\":{bundle_id},\"appName\":\"{}\",\"appId\":\"{}\",\"entry\":\"{}\",\"files\":{},\"deleted\":[{}]}}",
+        json_escape(app_name),
+        json_escape(app_id),
         json_escape(entry),
         files_json(files),
         deleted_json.join(",")
@@ -1387,6 +1403,8 @@ fn dev_client_thread(
     files: Arc<Mutex<BTreeMap<String, String>>>,
     bundle_id: Arc<AtomicU64>,
     entry: String,
+    app_name: String,
+    app_id: String,
 ) {
     let peer = stream
         .peer_addr()
@@ -1424,6 +1442,8 @@ fn dev_client_thread(
                     &entry,
                     &snapshot,
                     &[],
+                    &app_name,
+                    &app_id,
                 );
                 if write_half.write_all(msg.as_bytes()).is_err()
                     || write_half.write_all(b"\n").is_err()
@@ -1459,6 +1479,8 @@ fn dev_watcher_thread(
     clients: Arc<Mutex<Vec<TcpStream>>>,
     bundle_id: Arc<AtomicU64>,
     entry: String,
+    app_name: String,
+    app_id: String,
 ) {
     loop {
         thread::sleep(Duration::from_millis(400));
@@ -1501,7 +1523,7 @@ fn dev_watcher_thread(
             diff.len(),
             deleted.len()
         );
-        let msg = bundle_message("reload", id, &entry, &diff, &deleted);
+        let msg = bundle_message("reload", id, &entry, &diff, &deleted, &app_name, &app_id);
         broadcast(&clients, &msg);
     }
 }
@@ -1608,6 +1630,8 @@ fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
     let watcher_bundle = bundle_id.clone();
     let watcher_entry = entry.to_string();
     let watcher_root = root.to_path_buf();
+    let watcher_app_name = info.name.clone();
+    let watcher_app_id = info.id.clone();
     thread::spawn(move || {
         dev_watcher_thread(
             watcher_root,
@@ -1615,6 +1639,8 @@ fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
             watcher_clients,
             watcher_bundle,
             watcher_entry,
+            watcher_app_name,
+            watcher_app_id,
         )
     });
 
@@ -1661,7 +1687,9 @@ fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
                 let f = files.clone();
                 let b = bundle_id.clone();
                 let e = entry.to_string();
-                thread::spawn(move || dev_client_thread(s, c, f, b, e));
+                let an = info.name.clone();
+                let ai = info.id.clone();
+                thread::spawn(move || dev_client_thread(s, c, f, b, e, an, ai));
             }
             Err(e) => eprintln!("[dev] accept error: {e}"),
         }
