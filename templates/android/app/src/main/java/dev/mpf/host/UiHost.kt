@@ -30,6 +30,8 @@ import com.facebook.yoga.YogaJustify
 import com.facebook.yoga.YogaMeasureFunction
 import com.facebook.yoga.YogaMeasureMode
 import com.facebook.yoga.YogaMeasureOutput
+import com.facebook.yoga.YogaConfig
+import com.facebook.yoga.YogaConfigFactory
 import com.facebook.yoga.YogaNode
 import com.facebook.yoga.YogaNodeFactory
 import com.facebook.yoga.YogaPositionType
@@ -142,27 +144,43 @@ class UiHost(context: Context) : FrameLayout(context) {
     inner class YogaViewGroup(
         val node: YogaNode,
         val wrapHeight: Boolean = false,
+        var isRoot: Boolean = false,
     ) : ViewGroup(context) {
+        private val density: Float get() = resources.displayMetrics.density
+
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+            if (!isRoot) {
+                // Parent (the root group) already calculated this subtree.
+                // Recalculating here with spec sizes caused layout jumps
+                // on every re-render.
+                measureChildren()
+                val wPx = (node.layoutWidth * density).roundToInt()
+                val hPx = (node.layoutHeight * density).roundToInt()
+                setMeasuredDimension(
+                    if (wPx > 0) resolveSize(wPx, widthSpec) else MeasureSpec.getSize(widthSpec),
+                    if (hPx > 0) resolveSize(hPx, heightSpec) else MeasureSpec.getSize(heightSpec),
+                )
+                return
+            }
             val w = MeasureSpec.getSize(widthSpec)
             val h = MeasureSpec.getSize(heightSpec)
-            val calcW = if (w > 0) w.toFloat()
-                else resources.displayMetrics.widthPixels.toFloat()
+            val calcW = if (w > 0) w / density
+                else resources.displayMetrics.widthPixels / density
             if (wrapHeight) {
                 node.calculateLayout(calcW, Float.NaN)
-                val computedH = node.layoutHeight.roundToInt().coerceAtLeast(0)
+                val computedHPx = (node.layoutHeight * density).roundToInt().coerceAtLeast(0)
                 measureChildren()
                 setMeasuredDimension(
-                    MeasureSpec.getSize(MeasureSpec.makeMeasureSpec(calcW.roundToInt(), MeasureSpec.EXACTLY)),
-                    resolveSize(computedH, heightSpec),
+                    resolveSize((calcW * density).roundToInt(), widthSpec),
+                    resolveSize(computedHPx, heightSpec),
                 )
             } else {
-                val calcH = if (h > 0) h.toFloat() else calcW
+                val calcH = if (h > 0) h / density else calcW
                 node.calculateLayout(calcW, calcH)
                 measureChildren()
                 setMeasuredDimension(
-                    resolveSize(calcW.roundToInt(), widthSpec),
-                    resolveSize(calcH.roundToInt(), heightSpec),
+                    resolveSize((calcW * density).roundToInt(), widthSpec),
+                    resolveSize((calcH * density).roundToInt(), heightSpec),
                 )
             }
         }
@@ -172,8 +190,8 @@ class UiHost(context: Context) : FrameLayout(context) {
                 val child = getChildAt(i)
                 val cn: YogaNode? = nodes[child.id]
                 if (cn != null) {
-                    val cw = cn.layoutWidth.roundToInt().coerceAtLeast(0)
-                    val ch = cn.layoutHeight.roundToInt().coerceAtLeast(0)
+                    val cw = (cn.layoutWidth * density).roundToInt().coerceAtLeast(0)
+                    val ch = (cn.layoutHeight * density).roundToInt().coerceAtLeast(0)
                     child.measure(
                         MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
                         MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY),
@@ -186,16 +204,21 @@ class UiHost(context: Context) : FrameLayout(context) {
             val w = r - l
             val h = b - t
             if (w <= 0 || h <= 0) return
-            node.calculateLayout(w.toFloat(), if (wrapHeight) node.layoutHeight else h.toFloat())
+            if (isRoot) {
+                node.calculateLayout(
+                    w / density,
+                    if (wrapHeight) node.layoutHeight else h / density,
+                )
+            }
             for (i in 0 until childCount) {
                 val child = getChildAt(i)
                 val cn = nodes[child.id] ?: continue
-                val left = paddingLeft + cn.layoutX.roundToInt()
-                val top = paddingTop + cn.layoutY.roundToInt()
+                val left = paddingLeft + (cn.layoutX * density).roundToInt()
+                val top = paddingTop + (cn.layoutY * density).roundToInt()
                 child.layout(
                     left, top,
-                    left + cn.layoutWidth.roundToInt(),
-                    top + cn.layoutHeight.roundToInt(),
+                    left + (cn.layoutWidth * density).roundToInt(),
+                    top + (cn.layoutHeight * density).roundToInt(),
                 )
             }
         }
@@ -203,7 +226,15 @@ class UiHost(context: Context) : FrameLayout(context) {
 
     // ---------------- creation ----------------
 
-    private fun newNode(): YogaNode = YogaNodeFactory.create()
+    // Yoga units are points; with pointScaleFactor=density, Lua dp values
+    // land as real dp on screen (previously treated as raw pixels).
+    private val yogaConfig: YogaConfig by lazy {
+        YogaConfigFactory.create().apply {
+            setPointScaleFactor(resources.displayMetrics.density)
+        }
+    }
+
+    private fun newNode(): YogaNode = YogaNodeFactory.create(yogaConfig)
 
     private fun leafMeasure(view: View): YogaMeasureFunction {
         return object : YogaMeasureFunction {
@@ -211,23 +242,25 @@ class UiHost(context: Context) : FrameLayout(context) {
                 node: YogaNode, width: Float, widthMode: YogaMeasureMode,
                 height: Float, heightMode: YogaMeasureMode,
             ): Long {
+                // Yoga passes points; Android measures pixels.
+                val d = resources.displayMetrics.density
                 val wSpec = when (widthMode) {
                     YogaMeasureMode.EXACTLY ->
-                        MeasureSpec.makeMeasureSpec(width.roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY)
+                        MeasureSpec.makeMeasureSpec((width * d).roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY)
                     YogaMeasureMode.AT_MOST ->
-                        MeasureSpec.makeMeasureSpec(width.roundToInt().coerceAtLeast(0), MeasureSpec.AT_MOST)
+                        MeasureSpec.makeMeasureSpec((width * d).roundToInt().coerceAtLeast(0), MeasureSpec.AT_MOST)
                     else -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
                 }
                 val hSpec = when (heightMode) {
                     YogaMeasureMode.EXACTLY ->
-                        MeasureSpec.makeMeasureSpec(height.roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY)
+                        MeasureSpec.makeMeasureSpec((height * d).roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY)
                     YogaMeasureMode.AT_MOST ->
-                        MeasureSpec.makeMeasureSpec(height.roundToInt().coerceAtLeast(0), MeasureSpec.AT_MOST)
+                        MeasureSpec.makeMeasureSpec((height * d).roundToInt().coerceAtLeast(0), MeasureSpec.AT_MOST)
                     else -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
                 }
                 view.measure(wSpec, hSpec)
                 return YogaMeasureOutput.make(
-                    view.measuredWidth.toFloat(), view.measuredHeight.toFloat(),
+                    view.measuredWidth / d, view.measuredHeight / d,
                 )
             }
         }
@@ -260,6 +293,7 @@ class UiHost(context: Context) : FrameLayout(context) {
             }
             "Button" -> {
                 val b = Button(context)
+                b.isAllCaps = false
                 node.setMeasureFunction(leafMeasure(b))
                 view = b
             }
@@ -278,7 +312,7 @@ class UiHost(context: Context) : FrameLayout(context) {
             "ScrollView" -> {
                 val sv = ScrollView(context)
                 val innerNode = newNode()
-                val inner = YogaViewGroup(innerNode, wrapHeight = true)
+                val inner = YogaViewGroup(innerNode, wrapHeight = true, isRoot = true)
                 inner.id = -id // negative: not a Lua-addressable view
                 sv.addView(inner, FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -291,7 +325,7 @@ class UiHost(context: Context) : FrameLayout(context) {
                 val container = FrameLayout(context)
                 val wrapper = FrameLayout(context)
                 val contentNode = newNode()
-                val content = YogaViewGroup(contentNode, wrapHeight = (type == "Sheet"))
+                val content = YogaViewGroup(contentNode, wrapHeight = (type == "Sheet"), isRoot = true)
                 content.id = -id
                 if (type == "Sheet") {
                     wrapper.addView(content, FrameLayout.LayoutParams(
@@ -763,6 +797,9 @@ class UiHost(context: Context) : FrameLayout(context) {
                 lp.width = LayoutParams.WRAP_CONTENT
                 lp.height = LayoutParams.WRAP_CONTENT
             }
+        }
+        if (target === contentHost && childView is YogaViewGroup) {
+            (childView as YogaViewGroup).isRoot = true
         }
         target.addView(childView, lp)
         parents[childId] = parentId

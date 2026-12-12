@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "mpf-cli"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "include_dir",
 ]
