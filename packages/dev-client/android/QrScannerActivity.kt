@@ -18,7 +18,7 @@ import android.view.Gravity
 import android.widget.TextView
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.QRCodeReader
+import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.common.HybridBinarizer
 
 /**
