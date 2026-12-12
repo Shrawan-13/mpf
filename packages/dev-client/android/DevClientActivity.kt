@@ -2,18 +2,25 @@ package dev.mpf.devclient
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -34,25 +41,25 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
 /**
- * @mpf/dev-client home screen (package-provided, NOT core host code).
+ * @mpf/dev-client — an Expo-Dev-Client-style LAUNCHER shell, not part of
+ * the app's own UI.
  *
- * Expo-Dev-Client-style launcher with a lightweight dependency-free UI:
- *  - previous dev-server connections (persisted), app name fetched from
- *    the server, last-connected time; tap to reconnect, Remove to forget;
- *  - manual host/port connect + QR scan pairing;
- *  - on a successful bundle the app takes the FULL screen — dev controls
- *    are hidden; long-press the app to surface the slim dev bar
- *    (Dev home / Disconnect);
- *  - safe-area insets applied on the root (edge-to-edge ready).
+ * Two modes:
+ *  1. Launcher (this dev-client UI): previous connections (app name
+ *     fetched from the server, last-connected time), manual connect,
+ *     QR pairing. Header/status live HERE only.
+ *  2. App: once a bundle applies, the screen shows exactly what the
+ *     release build shows — full-screen app content, no dev chrome.
+ *     Dev tools are a hidden menu (Expo-style): shake the device
+ *     (or long-press) to toggle it. It also appears automatically
+ *     when a bundle errors (redbox-style).
  *
- * Protocol v1 (newline-delimited JSON over TCP):
- *   client -> server: {"type":"hello","protocol":1,"clientVersion":"..." ,...}
- *   server -> client: {"type":"welcome","bundleId":N,"appName":"...","appId":"...",
- *                      "entry":"main.lua","files":{...}}
- *   server -> client: {"type":"reload", ...same, "deleted":[...]}
- *   client -> server: {"type":"applied","bundleId":N,"ok":bool,"error":...}
+ * Protocol v1 (newline-delimited JSON over TCP): see handleMessage.
+ * UI is framework-only native views (lightweight, zero deps beyond ZXing
+ * for QR decode); safe-area insets applied on the root.
  */
 class DevClientActivity : Activity() {
 
@@ -63,6 +70,7 @@ class DevClientActivity : Activity() {
         var lastConnected: Long,
     )
 
+    private lateinit var rootView: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var homeContainer: LinearLayout
     private lateinit var recentsView: LinearLayout
@@ -70,18 +78,25 @@ class DevClientActivity : Activity() {
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
     private lateinit var connectButton: Button
-    private lateinit var resultContainer: LinearLayout
-    private lateinit var devBar: LinearLayout
-    private lateinit var resultTitle: TextView
+
+    // app mode
+    private lateinit var resultContainer: FrameLayout
     private lateinit var resultView: TextView
+    private lateinit var devMenu: LinearLayout
+    private lateinit var menuTitle: TextView
+    private lateinit var menuStatus: TextView
 
     private lateinit var prefs: SharedPreferences
+    private var sensorManager: SensorManager? = null
+    private var shakeListener: SensorEventListener? = null
+    private var lastShakeMs = 0L
 
     @Volatile private var socket: Socket? = null
     @Volatile private var writer: PrintWriter? = null
     @Volatile private var currentHost: String = ""
     @Volatile private var currentPort: Int = 8765
     @Volatile private var currentAppName: String = ""
+    @Volatile private var currentEntryFile: File? = null
     @Volatile private var hintShown = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -90,9 +105,52 @@ class DevClientActivity : Activity() {
         buildUi()
         renderRecents()
         log("USB works everywhere (adb reverse). Wi-Fi needs both devices on the same LAN.")
+        setupShake()
     }
 
-    // ---------------- styling helpers (framework-only, no deps) ----------------
+    override fun onResume() {
+        super.onResume()
+        sensorManager?.let { sm ->
+            shakeListener?.let { listener ->
+                sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sensor ->
+                    sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+                }
+            }
+        }
+    }
+
+    override fun onPause() {
+        shakeListener?.let { sensorManager?.unregisterListener(it) }
+        super.onPause()
+    }
+
+    /** Expo-style shake gesture -> toggle the hidden dev menu. */
+    private fun setupShake() {
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        shakeListener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent?) {
+                if (event == null || resultContainer.visibility != View.VISIBLE) return
+                val x = event.values[0]
+                val y = event.values[1]
+                val z = event.values[2]
+                val gForce = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
+                val now = System.currentTimeMillis()
+                if (gForce > 2.4 && now - lastShakeMs > 900) {
+                    lastShakeMs = now
+                    toggleDevMenu()
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+    }
+
+    private fun toggleDevMenu() {
+        devMenu.visibility =
+            if (devMenu.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
+    // ---------------- styling helpers (framework-only) ----------------
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -105,7 +163,7 @@ class DevClientActivity : Activity() {
         }
     }
 
-    /** Base padding + system-bar insets (safe area), edge-to-edge safe. */
+    /** Base padding + system-bar insets (safe area), edge-to-edge ready. */
     private fun applySafeArea(root: View) {
         val baseL = dp(20); val baseT = dp(16); val baseR = dp(20); val baseB = dp(16)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -166,19 +224,23 @@ class DevClientActivity : Activity() {
         return t
     }
 
-    // ---------------- UI ----------------
+    // ---------------- UI: launcher + clean app mode ----------------
 
     private fun buildUi() {
-        val root = LinearLayout(this)
-        root.orientation = LinearLayout.VERTICAL
-        root.setBackgroundColor(Color.parseColor("#0F1216"))
+        rootView = LinearLayout(this)
+        rootView.orientation = LinearLayout.VERTICAL
+        rootView.setBackgroundColor(Color.parseColor("#0F1216"))
+
+        // ---- launcher (dev-client home). Header/status live ONLY here. ----
+        homeContainer = LinearLayout(this)
+        homeContainer.orientation = LinearLayout.VERTICAL
 
         val title = TextView(this)
         title.text = "MPF Dev Client"
         title.textSize = 26f
         title.setTextColor(Color.parseColor("#F2F4F7"))
         title.setTypeface(title.typeface, android.graphics.Typeface.BOLD)
-        root.addView(title)
+        homeContainer.addView(title)
 
         statusView = TextView(this)
         statusView.text = "disconnected"
@@ -191,11 +253,7 @@ class DevClientActivity : Activity() {
         )
         statusParams.topMargin = dp(10)
         statusView.layoutParams = statusParams
-        root.addView(statusView)
-
-        // ---- home (launcher) ----
-        homeContainer = LinearLayout(this)
-        homeContainer.orientation = LinearLayout.VERTICAL
+        homeContainer.addView(statusView)
 
         homeContainer.addView(sectionLabel("PREVIOUS CONNECTIONS"))
 
@@ -256,72 +314,117 @@ class DevClientActivity : Activity() {
             logScroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
         )
-        root.addView(homeContainer, LinearLayout.LayoutParams(
+        rootView.addView(homeContainer, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
 
-        // ---- app/result view: clean full screen, dev bar hidden ----
-        resultContainer = LinearLayout(this)
-        resultContainer.orientation = LinearLayout.VERTICAL
+        // ---- app mode: exactly what the release build shows ----
+        // No title, no status, no dev chrome. Mirrors MainActivity's
+        // placeholder look (white window, dark text, safe padding).
+        resultContainer = FrameLayout(this)
         resultContainer.visibility = View.GONE
+        resultContainer.setBackgroundColor(Color.WHITE)
 
-        devBar = LinearLayout(this)
-        devBar.orientation = LinearLayout.HORIZONTAL
-        devBar.visibility = View.GONE
-        devBar.background = roundedFill("#171C23", 14, "#262E39")
-        devBar.setPadding(dp(14), dp(8), dp(8), dp(8))
-        devBar.gravity = android.view.Gravity.CENTER_VERTICAL
+        resultView = TextView(this)
+        resultView.textSize = 20f
+        resultView.setTextColor(Color.parseColor("#111314"))
+        resultView.setPadding(dp(4), dp(8), dp(4), dp(4))
+        // Fallback gesture for emulators: long-press toggles the dev menu.
+        resultView.setOnLongClickListener {
+            toggleDevMenu()
+            true
+        }
+        resultContainer.addView(
+            resultView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
-        resultTitle = TextView(this)
-        resultTitle.textSize = 15f
-        resultTitle.setTextColor(Color.parseColor("#F2F4F7"))
-        resultTitle.setTypeface(resultTitle.typeface, android.graphics.Typeface.BOLD)
-        devBar.addView(resultTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // Hidden dev menu (shake / long-press): the only dev UI in app mode.
+        devMenu = LinearLayout(this)
+        devMenu.orientation = LinearLayout.VERTICAL
+        devMenu.visibility = View.GONE
+        devMenu.background = roundedFill("#171C23", 18, "#262E39")
+        devMenu.setPadding(dp(18), dp(14), dp(18), dp(14))
 
+        val menuHeader = TextView(this)
+        menuHeader.text = "Dev menu"
+        menuHeader.textSize = 12f
+        menuHeader.setTextColor(Color.parseColor("#8A94A6"))
+        menuHeader.setTypeface(menuHeader.typeface, android.graphics.Typeface.BOLD)
+        if (Build.VERSION.SDK_INT >= 21) menuHeader.letterSpacing = 0.12f
+        devMenu.addView(menuHeader)
+
+        menuTitle = TextView(this)
+        menuTitle.textSize = 17f
+        menuTitle.setTextColor(Color.parseColor("#F2F4F7"))
+        menuTitle.setTypeface(menuTitle.typeface, android.graphics.Typeface.BOLD)
+        menuTitle.setPadding(0, dp(6), 0, 0)
+        devMenu.addView(menuTitle)
+
+        menuStatus = TextView(this)
+        menuStatus.textSize = 13f
+        menuStatus.setTextColor(Color.parseColor("#9AA3B2"))
+        menuStatus.setPadding(0, dp(2), 0, dp(10))
+        devMenu.addView(menuStatus)
+
+        val menuRow = LinearLayout(this)
+        menuRow.orientation = LinearLayout.HORIZONTAL
+        val reloadButton = ghostButton("Reload")
+        reloadButton.setOnClickListener { rerunCurrentEntry() }
         val homeButton = ghostButton("Dev home")
         homeButton.setOnClickListener { showHome() }
-        devBar.addView(homeButton)
-
         val disconnectButton = ghostButton("Disconnect", "#FF7A72")
         disconnectButton.setOnClickListener {
             disconnect()
             showHome()
         }
-        devBar.addView(disconnectButton)
+        menuRow.addView(reloadButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        menuRow.addView(homeButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        menuRow.addView(disconnectButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        devMenu.addView(menuRow)
 
-        resultContainer.addView(devBar)
+        val menuParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM,
+        )
+        menuParams.setMargins(dp(12), dp(12), dp(12), dp(12))
+        resultContainer.addView(devMenu, menuParams)
 
-        resultView = TextView(this)
-        resultView.textSize = 20f
-        resultView.setTextColor(Color.parseColor("#F2F4F7"))
-        resultView.setPadding(0, dp(24), 0, 0)
-        // Dev controls are hidden while the app is on screen; long-press reveals them.
-        resultView.setOnLongClickListener {
-            devBar.visibility = if (devBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            true
-        }
-        resultContainer.addView(resultView, LinearLayout.LayoutParams(
+        rootView.addView(resultContainer, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
 
-        root.addView(resultContainer, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-        ))
-
-        setContentView(root)
-        applySafeArea(root)
+        setContentView(rootView)
+        applySafeArea(rootView)
     }
 
     private fun showHome() {
+        devMenu.visibility = View.GONE
         resultContainer.visibility = View.GONE
-        devBar.visibility = View.GONE
         homeContainer.visibility = View.VISIBLE
+        rootView.setBackgroundColor(Color.parseColor("#0F1216"))
         renderRecents()
     }
 
     private fun showResult() {
         homeContainer.visibility = View.GONE
         resultContainer.visibility = View.VISIBLE
+        // app mode mirrors the release build's window
+        rootView.setBackgroundColor(Color.WHITE)
+    }
+
+    private fun rerunCurrentEntry() {
+        val entry = currentEntryFile ?: return
+        if (!entry.isFile) return
+        val result = NativeBridge.runLuaFile(entry.absolutePath)
+        if (!result.startsWith("MPF:")) {
+            resultView.text = result
+            menuStatus.text = "reloaded locally"
+        } else {
+            menuStatus.text = result
+        }
     }
 
     // ---------------- recents (persisted) ----------------
@@ -392,7 +495,7 @@ class DevClientActivity : Activity() {
         for (r in list) {
             val row = LinearLayout(this)
             row.orientation = LinearLayout.HORIZONTAL
-            row.gravity = android.view.Gravity.CENTER_VERTICAL
+            row.gravity = Gravity.CENTER_VERTICAL
             row.background = roundedFill("#171C23", 16, "#262E39")
             row.setPadding(dp(16), dp(12), dp(8), dp(12))
             row.isClickable = true
@@ -528,7 +631,7 @@ class DevClientActivity : Activity() {
                 val hello = JSONObject()
                     .put("type", "hello")
                     .put("protocol", 1)
-                    .put("clientVersion", "0.4.2")
+                    .put("clientVersion", "0.4.3")
                     .put("project", applicationInfo.loadLabel(packageManager).toString())
                 w.println(hello.toString())
                 runOnUiThread {
@@ -631,26 +734,30 @@ class DevClientActivity : Activity() {
             runOnUiThread { log("bundle #$bundleId: entry $entry missing") }
             return
         }
+        currentEntryFile = entryFile
 
         runOnUiThread {
             val result = NativeBridge.runLuaFile(entryFile.absolutePath)
+            menuTitle.text = currentAppName.ifBlank { entry }
             if (result.startsWith("MPF:")) {
+                // redbox-style: keep last good app content, surface dev menu
                 sendApplied(bundleId, false, result)
-                devBar.visibility = View.VISIBLE
-                setStatus("error in bundle #$bundleId (showing last good)")
+                menuStatus.text = result
+                showResult()
+                devMenu.visibility = View.VISIBLE
                 log(result)
-                log("fix the Lua and save — reload is automatic")
             } else {
                 resultView.text = result
-                resultTitle.text = currentAppName.ifBlank { entry }
-                sendApplied(bundleId, true, null)
+                menuStatus.text = "bundle #$bundleId · $currentHost:$currentPort"
                 setStatus("bundle #$bundleId applied · $currentHost:$currentPort")
+                sendApplied(bundleId, true, null)
                 log("applied bundle #$bundleId")
                 showResult()
+                devMenu.visibility = View.GONE
                 if (!hintShown) {
                     hintShown = true
                     Toast.makeText(
-                        this, "Long-press the app for dev options", Toast.LENGTH_SHORT,
+                        this, "Shake or long-press for dev menu", Toast.LENGTH_SHORT,
                     ).show()
                 }
             }
@@ -673,7 +780,7 @@ class DevClientActivity : Activity() {
     }
 
     private fun setStatus(s: String) {
-        statusView.text = s
+        if (::statusView.isInitialized) statusView.text = s
     }
 
     private fun log(s: String) {
