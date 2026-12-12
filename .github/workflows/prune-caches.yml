@@ -1,0 +1,28 @@
+name: Prune Caches
+
+# Manual hygiene: delete ALL mpf-* caches in this repo.
+# The next workflow run refills them with a fresh latest entry.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete all mpf-* caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --limit 300 --json id,key \
+            --jq -r '.[] | select(.key | startswith("mpf-")) | "\(.id) \(.key)"' \
+          | while read -r id key; do
+              echo "deleting $key ($id)"
+              gh cache delete "$id" || true
+            done
+          echo "remaining mpf-* caches:"
+          gh cache list --repo "$GITHUB_REPOSITORY" --limit 300 --json key \
+            --jq -r '.[].key | select(startswith("mpf-"))' || true

@@ -1,0 +1,7 @@
+[app]
+name = "rawkit"
+id = "dev.mpf.rawkit"
+entry = "main.lua"
+version = "0.1.0"
+
+[dependencies]

@@ -1,0 +1,55 @@
+name: Rust
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo (latest-only, see prune step)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mpf-rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            mpf-rust-${{ runner.os }}-
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      # Cache entries are immutable per key, so every run saves a fresh
+      # unique key. Delete all older mpf-rust-* caches here; this run's
+      # cache is saved by actions/cache after the job and becomes the
+      # single latest entry the next run restores from.
+      - name: Prune older Rust caches
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache list --limit 200 --json id,key \
+            --jq -r '.[] | select(.key | startswith("mpf-rust-")) | .id' \
+          | while read -r id; do gh cache delete "$id" || true; done

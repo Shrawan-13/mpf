@@ -19,10 +19,13 @@ What's in the tree right now:
 - `examples/hello/` — smallest possible app: entry chunk returns a string,
   host displays it
 
-Deliberate Step-1 limit: **no APK is compiled from this dev environment.**
-`mpf build android` stages the host + your Lua into `.mpf/build/android/`;
-the Gradle/NDK compile is wired up when building on a proper build
-machine or CI. Installing/launching on a device follows the same step.
+APKs are built **by the `mpf` CLI in GitHub Actions**, never on the
+framework dev machine (use `--dry-run` there). Flow:
+`.github/workflows/release-cli.yml` publishes the CLI binary to GitHub
+Releases; `.github/workflows/build-rawkit-apk.yml` (manual) downloads that
+binary and runs `mpf build android` on the `rawkit/` test app — LuaJIT
+cross-compile (cached), Gradle, APK out. Caches are latest-only: each run
+saves fresh keys and prunes all older `mpf-*` caches at the end.
 
 ## Quick start (Step 1)
 

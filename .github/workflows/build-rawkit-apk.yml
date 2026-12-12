@@ -1,0 +1,129 @@
+name: Build Rawkit APK
+
+# Manual workflow. Downloads the mpf CLI from GitHub Releases and builds
+# the Rawkit test app (rawkit/) using ONLY that CLI:
+#   mpf build android   ->  LuaJIT cross-build (cached) + Gradle APK
+on:
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: "CLI release version, e.g. 0.1.0 (blank = latest release)"
+        required: false
+        default: ""
+      variant:
+        description: "Build variant"
+        required: true
+        default: debug
+        type: choice
+        options:
+          - debug
+          - release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rawkit-apk
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: "27.0.12077973"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # --- caches: unique key per run + restore-keys prefix = always the
+      # --- latest entry is restored; older entries are pruned at the end.
+      - name: Restore Android NDK cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          key: mpf-android-ndk${{ env.NDK_VERSION }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            mpf-android-ndk${{ env.NDK_VERSION }}-${{ runner.os }}-
+
+      - name: Restore Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: mpf-android-gradle-${{ hashFiles('templates/android/**', 'rawkit/**') }}-${{ github.run_id }}
+          restore-keys: |
+            mpf-android-gradle-
+
+      - name: Restore LuaJIT cross-build cache
+        uses: actions/cache@v4
+        with:
+          path: rawkit/.mpf/cache
+          key: mpf-luajit-${{ hashFiles('third_party/luajit/**') }}-${{ github.run_id }}
+          restore-keys: |
+            mpf-luajit-
+
+      - name: Ensure Android SDK components
+        run: |
+          SDKMGR=$(command -v sdkmanager || find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n1)
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          [ -d "$ANDROID_HOME/platforms/android-35" ] || "$SDKMGR" "platforms;android-35"
+          [ -d "$ANDROID_HOME/build-tools/35.0.0" ] || "$SDKMGR" "build-tools;35.0.0"
+          [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] || "$SDKMGR" "ndk;$NDK_VERSION"
+          ls "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt"
+
+      - name: Download mpf CLI from GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/mpf-cli"
+          if [ -n "${{ inputs.cli_version }}" ]; then
+            gh release download "v${{ inputs.cli_version }}" \
+              --repo "$GITHUB_REPOSITORY" --pattern "mpf-linux-x86_64" \
+              --dir "$RUNNER_TEMP/mpf-cli"
+          else
+            gh release download \
+              --repo "$GITHUB_REPOSITORY" --pattern "mpf-linux-x86_64" \
+              --dir "$RUNNER_TEMP/mpf-cli"
+          fi
+          install -m 0755 "$RUNNER_TEMP/mpf-cli/mpf-linux-x86_64" "$RUNNER_TEMP/mpf-cli/mpf"
+          echo "$RUNNER_TEMP/mpf-cli" >> "$GITHUB_PATH"
+          mpf --version
+          mpf doctor || true
+
+      - name: Build Rawkit APK with the mpf CLI
+        working-directory: rawkit
+        env:
+          MPF_CACHE_DIR: ${{ github.workspace }}/rawkit/.mpf/cache
+        run: |
+          if [ "${{ inputs.variant }}" = "release" ]; then
+            mpf build android --release
+          else
+            mpf build android
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rawkit-${{ inputs.variant }}
+          path: rawkit/.mpf/out/*.apk
+          if-no-files-found: error
+
+      # Delete every older Android/LuaJIT cache; this run's caches are
+      # saved by actions/cache after the job, leaving only the latest.
+      - name: Prune older Android caches
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache list --limit 200 --json id,key \
+            --jq -r '.[] | select(.key | startswith("mpf-android-") or startswith("mpf-luajit-")) | .id' \
+          | while read -r id; do gh cache delete "$id" || true; done

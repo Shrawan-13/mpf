@@ -1,32 +1,42 @@
-//! MPF CLI — Step 1 spine.
+//! MPF CLI.
 //!
-//! Implemented now (all verifiable without building an APK):
-//!   mpf init [name]         scaffold a project (mpf.toml + main.lua)
-//!   mpf pkg add|remove|list edit [dependencies] / [dev-dependencies] in mpf.toml
-//!   mpf doctor              check the local toolchain
-//!   mpf build android [--dry-run]
-//!                           stage the Android host template + copy the
-//!                           project's Lua into assets (APK compilation is
-//!                           deliberately NOT invoked in Step 1: it needs a
-//!                           build machine/CI, see docs/ARCHITECTURE.md)
-//!   mpf run android         stage, then report connected devices
-//!   mpf dev                 dev server entry point — provided by the opt-in
-//!                           @mpf/dev-client package, checked here
+//!   mpf init [name]                scaffold a project (mpf.toml + main.lua)
+//!   mpf pkg add|remove|list        edit [dependencies] / [dev-dependencies]
+//!   mpf doctor                     check the local toolchain
+//!   mpf build android [--release] [--dry-run]
+//!                                  stage the Android host, cross-compile
+//!                                  LuaJIT for Android (cached), run Gradle,
+//!                                  and copy the APK to .mpf/out/
+//!   mpf run android                build, install via adb, launch
+//!   mpf dev                        provided by the opt-in @mpf/dev-client
+//!                                  package (checked here; core stays clean)
 //!
-//! Deliberately NOT in the core CLI: dev-client behaviour (home screen,
-//! hot reload, overlay). That arrives as the @mpf/dev-client package.
+//! The binary is self-contained: the Android host template and the LuaJIT
+//! sources are embedded at compile time (include_dir), so a released binary
+//! dropped on any machine can build apps. APK compilation is invoked by
+//! end users / CI — framework development happens with `--dry-run` here.
 
+use include_dir::{include_dir, Dir};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Android host template, embedded so released binaries are standalone.
+static TEMPLATES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/templates/android");
+
+/// Vendored LuaJIT sources (Makefile + src + dynasm), embedded likewise.
+static LUAJIT: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/third_party/luajit");
+
+/// Step 1 target: single ABI / API level (matches template minSdk 26).
+const ABI: &str = "arm64-v8a";
+const API_LEVEL: u32 = 26;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let code = run(&args);
-    exit(code);
+    exit(run(&args));
 }
 
 fn run(args: &[String]) -> i32 {
@@ -63,7 +73,7 @@ fn print_help() {
          \x20 mpf pkg remove <name>\n\
          \x20 mpf pkg list\n\
          \x20 mpf doctor                 check toolchain\n\
-         \x20 mpf build android [--dry-run]\n\
+         \x20 mpf build android [--release] [--dry-run]\n\
          \x20 mpf run android\n\
          \x20 mpf dev                    hot-reload dev session (@mpf/dev-client pkg)\n\
          \x20 mpf --version\n"
@@ -77,14 +87,12 @@ fn run_output(prog: &str, args: &[&str]) -> Option<String> {
     if out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if stdout.is_empty() {
-            // e.g. `java -version` writes to stderr.
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             Some(err.lines().next().unwrap_or("").to_string())
         } else {
-            Some(stdout)
+            Some(stdout.lines().next().unwrap_or("").to_string())
         }
     } else {
-        // java -version writes to stderr; accept either stream on failure.
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if err.is_empty() {
             None
@@ -114,6 +122,27 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_dir_recursive(&from, &to)?;
         } else {
             fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_embedded(dir: &Dir, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in dir.entries() {
+        // include_dir subdir entry paths are relative to the root dir,
+        // so join by leaf name against the current recursion destination.
+        let Some(name) = entry.path().file_name() else {
+            continue;
+        };
+        let out = dst.join(name);
+        if let Some(file) = entry.as_file() {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, file.contents())?;
+        } else if let Some(sub) = entry.as_dir() {
+            extract_embedded(sub, &out)?;
         }
     }
     Ok(())
@@ -160,23 +189,29 @@ fn cmd_doctor() -> i32 {
     }
 
     println!("mpf doctor (toolchain check)\n");
-    check!("rustc (mpf CLI itself)", run_output("rustc", &["--version"]));
+    check!(
+        "rustc (mpf CLI itself)",
+        run_output("rustc", &["--version"])
+    );
     check!("java (Android builds)", run_output("java", &["-version"]));
-    check!("adb", run_output("adb", &["--version"]).map(|s| s.lines().next().unwrap_or("").to_string()));
+    check!("adb", run_output("adb", &["--version"]));
+    check!(
+        "make (LuaJIT cross-build)",
+        run_output("make", &["--version"])
+    );
 
-    let sdk = env::var("ANDROID_HOME").ok().or_else(|| env::var("ANDROID_SDK_ROOT").ok());
+    let sdk = env::var("ANDROID_HOME")
+        .ok()
+        .or_else(|| env::var("ANDROID_SDK_ROOT").ok());
     match &sdk {
         Some(s) if Path::new(s).is_dir() => {
-            let ndk = Path::new(s).join("ndk");
-            let ndk_list: Vec<String> = fs::read_dir(&ndk)
-                .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-                .unwrap_or_default();
             println!("  [OK]   Android SDK: {s}");
-            if ndk_list.is_empty() {
-                println!("  [MISS] Android NDK (looked in {s}/ndk)");
-                missing += 1;
-            } else {
-                println!("  [OK]   Android NDK: {}", ndk_list.join(", "));
+            match find_ndk_bin() {
+                Ok(bin) => println!("  [OK]   Android NDK clang: {}", bin.display()),
+                Err(e) => {
+                    println!("  [MISS] Android NDK: {e}");
+                    missing += 1;
+                }
             }
         }
         _ => {
@@ -184,14 +219,17 @@ fn cmd_doctor() -> i32 {
             missing += 1;
         }
     }
-    check!("luajit (host, optional — runtime is vendored)", run_output("luajit", &["-v"]));
     check!(
-        "android host template",
-        template_android_dir().map(|p| p.display().to_string())
+        "luajit (host, optional — runtime is vendored)",
+        run_output("luajit", &["-v"])
+    );
+    check!(
+        "android host template (embedded)",
+        Some(format!("{} entries embedded", TEMPLATES.entries().len()))
     );
 
-    println!("\nnote: APK compilation happens on the user's build machine / CI,");
-    println!("      it is not required (or run) on every dev machine.");
+    println!("\nnote: APK compilation is run by `mpf build android` on the");
+    println!("      user's machine / CI; the framework is developed with --dry-run.");
     if missing == 0 {
         println!("\nall required tools present. ready to build.");
         0
@@ -210,7 +248,10 @@ fn cmd_init(args: &[String]) -> i32 {
         None => cwd.clone(),
     };
     if dir.join("mpf.toml").is_file() {
-        eprintln!("mpf: {} already contains mpf.toml — nothing to do", dir.display());
+        eprintln!(
+            "mpf: {} already contains mpf.toml — nothing to do",
+            dir.display()
+        );
         return 1;
     }
     let name = dir
@@ -223,7 +264,7 @@ fn cmd_init(args: &[String]) -> i32 {
         return 1;
     }
     let manifest = format!(
-        "[app]\nname = \"{name}\"\nentry = \"main.lua\"\n\n[dependencies]\n"
+        "[app]\nname = \"{name}\"\nid = \"dev.mpf.{name}\"\nentry = \"main.lua\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
     );
     let main_lua = "-- MPF app entry. Step 1 contract: return a string to display.\n\
                     print(\"hello from LuaJIT\")\n\n\
@@ -234,15 +275,13 @@ fn cmd_init(args: &[String]) -> i32 {
 
     println!("created MPF project in {}", dir.display());
     println!("next:");
-    println!("  cd {}", dir.file_name().unwrap_or_default().to_string_lossy());
-    println!("  mpf build android --dry-run   # stage the Android host");
-    println!("  mpf doctor                    # check your toolchain");
+    println!("  mpf build android   # build an APK (needs Android SDK/NDK)");
+    println!("  mpf doctor          # check your toolchain");
     0
 }
 
-// ---------- pkg (mpf.toml dependency editing, no registry yet) ----------
+// ---------- manifest (mpf.toml) ----------
 
-/// Key of a toml `key = value` line, handling quoted keys ("@mpf/dev-client").
 fn toml_line_key(line: &str) -> Option<String> {
     let t = line.trim();
     if t.is_empty() || t.starts_with('#') || t.starts_with('[') {
@@ -265,6 +304,35 @@ fn section_of(line: &str) -> Option<String> {
     }
 }
 
+/// Value of a string key in a toml section (simple, sufficient for [app]).
+fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut cur = String::new();
+    for line in text.lines() {
+        if let Some(s) = section_of(line) {
+            cur = s;
+            continue;
+        }
+        if cur == section && toml_line_key(line).as_deref() == Some(key) {
+            let v = line.splitn(2, '=').nth(1)?.trim();
+            return Some(v.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+struct AppInfo {
+    name: String,
+    id: String,
+}
+
+fn app_info(root: &Path) -> AppInfo {
+    let text = fs::read_to_string(root.join("mpf.toml")).unwrap_or_default();
+    let name = toml_value(&text, "app", "name").unwrap_or_else(|| "mpf-app".to_string());
+    let id = toml_value(&text, "app", "id")
+        .unwrap_or_else(|| format!("dev.mpf.{}", name.replace('-', "_")));
+    AppInfo { name, id }
+}
+
 struct Manifest {
     path: PathBuf,
     text: String,
@@ -285,8 +353,7 @@ impl Manifest {
             }
         }
     }
-    fn entries(&self) -> Vec<(String, String, String)> {
-        // (section, key, value-line)
+    fn entries(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let mut section = String::new();
         for line in self.text.lines() {
@@ -296,7 +363,7 @@ impl Manifest {
             }
             if section == "dependencies" || section == "dev-dependencies" {
                 if let Some(k) = toml_line_key(line) {
-                    out.push((section.clone(), k, line.trim().to_string()));
+                    out.push((section.clone(), k));
                 }
             }
         }
@@ -305,7 +372,7 @@ impl Manifest {
     fn has_dev_client(&self) -> bool {
         self.entries()
             .iter()
-            .any(|(s, k, _)| s == "dev-dependencies" && k.contains("dev-client"))
+            .any(|(s, k)| s == "dev-dependencies" && k.contains("dev-client"))
     }
     fn add(&mut self, section: &str, name: &str, version: &str) {
         let newline = format!("\"{name}\" = \"{version}\"");
@@ -315,7 +382,6 @@ impl Manifest {
         for (i, line) in lines.iter().enumerate() {
             if let Some(s) = section_of(line) {
                 if cur == section && insert_at.is_none() {
-                    // insert before the next section header, skipping trailing blanks
                     insert_at = Some(i);
                 }
                 cur = s;
@@ -350,7 +416,12 @@ impl Manifest {
     }
 }
 
-fn header_or_append(lines: &mut Vec<String>, section: &str, newline: &str, insert_at: Option<usize>) {
+fn header_or_append(
+    lines: &mut Vec<String>,
+    section: &str,
+    newline: &str,
+    insert_at: Option<usize>,
+) {
     if let Some(mut at) = insert_at {
         while at > 0 && lines[at - 1].trim().is_empty() {
             at -= 1;
@@ -358,8 +429,9 @@ fn header_or_append(lines: &mut Vec<String>, section: &str, newline: &str, inser
         lines.insert(at, newline.to_string());
         return;
     }
-    // No such section yet: append it (unless it existed but empty/at EOF).
-    let has_section = lines.iter().any(|l| section_of(l).as_deref() == Some(section));
+    let has_section = lines
+        .iter()
+        .any(|l| section_of(l).as_deref() == Some(section));
     if has_section {
         lines.push(newline.to_string());
     } else {
@@ -389,7 +461,7 @@ fn cmd_pkg(args: &[String]) -> i32 {
             if entries.is_empty() {
                 println!("no dependencies declared in mpf.toml");
             } else {
-                for (section, key, _) in &entries {
+                for (section, key) in &entries {
                     println!("[{section}] {key}");
                 }
             }
@@ -416,13 +488,17 @@ fn cmd_pkg(args: &[String]) -> i32 {
                 eprintln!("mpf: no mpf.toml found (run inside a project)");
                 return 1;
             };
-            let section = if dev { "dev-dependencies" } else { "dependencies" };
+            let section = if dev {
+                "dev-dependencies"
+            } else {
+                "dependencies"
+            };
             m.add(section, &name, &version);
             let code = m.save();
             if code == 0 {
                 println!("added {name} = \"{version}\" to [{section}] in mpf.toml");
                 println!("note: registry resolution/download lands with the package system;");
-                println!("      Step 1 records the dependency in the manifest only.");
+                println!("      for now this records the dependency in the manifest only.");
             }
             code
         }
@@ -452,19 +528,179 @@ fn cmd_pkg(args: &[String]) -> i32 {
     }
 }
 
-// ---------- build / run / dev ----------
+// ---------- Android build ----------
+
+fn cache_base(root: &Path) -> PathBuf {
+    env::var("MPF_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join(".mpf/cache"))
+}
+
+fn fnv_hash_dir(dir: &Dir, state: &mut u64) {
+    fn mix(state: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *state ^= b as u64;
+            *state = state.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    for entry in dir.entries() {
+        mix(state, entry.path().to_string_lossy().as_bytes());
+        if let Some(f) = entry.as_file() {
+            mix(state, f.contents());
+        } else if let Some(sub) = entry.as_dir() {
+            fnv_hash_dir(sub, state);
+        }
+    }
+}
+
+fn find_ndk_bin() -> Result<PathBuf, String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = env::var("ANDROID_NDK_HOME") {
+        roots.push(PathBuf::from(p));
+    }
+    if let Ok(s) = env::var("ANDROID_HOME").or_else(|_| env::var("ANDROID_SDK_ROOT")) {
+        let sdk = PathBuf::from(s);
+        roots.push(sdk.join("ndk-bundle"));
+        if let Ok(rd) = fs::read_dir(sdk.join("ndk")) {
+            let mut versions: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            versions.sort_by(|a, b| b.cmp(a));
+            roots.extend(versions);
+        }
+    }
+    for ndk in &roots {
+        let prebuilt = ndk.join("toolchains/llvm/prebuilt");
+        if let Ok(rd) = fs::read_dir(&prebuilt) {
+            for host in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
+                let bin = host.join("bin");
+                if bin
+                    .join(format!("aarch64-linux-android{API_LEVEL}-clang"))
+                    .is_file()
+                {
+                    return Ok(bin);
+                }
+            }
+        }
+    }
+    Err("no NDK with aarch64 clang found (set ANDROID_HOME / ANDROID_NDK_HOME)".to_string())
+}
+
+/// Cross-compile LuaJIT for arm64-v8a (API 26), using the upstream recipe.
+/// Cached under <cache>/luajit/<hash>-arm64v8a-api<api>/ as libluajit.a +
+/// include/: a warm cache makes repeat builds skip compilation entirely.
+fn ensure_luajit(root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv_hash_dir(&LUAJIT, &mut hash);
+    let key = format!("{hash:016x}-arm64v8a-api{API_LEVEL}");
+    let dir = cache_base(root).join("luajit").join(&key);
+    let lib = dir.join("libluajit.a");
+    let inc = dir.join("include");
+    if lib.is_file() && inc.join("lua.h").is_file() {
+        println!("luajit: cache hit ({key})");
+        return Ok((lib, inc));
+    }
+
+    let bin = find_ndk_bin()?;
+    let clang = bin.join(format!("aarch64-linux-android{API_LEVEL}-clang"));
+    let cross = bin.join("aarch64-linux-android-");
+    let work = dir.with_extension("work");
+    if work.exists() {
+        let _ = fs::remove_dir_all(&work);
+    }
+    extract_embedded(&LUAJIT, &work).map_err(|e| format!("extract luajit: {e}"))?;
+
+    println!("luajit: cross-compiling for {ABI} (api {API_LEVEL}) ...");
+    let out = Command::new("make")
+        .arg("-C")
+        .arg(work.join("src"))
+        .arg(format!("CROSS={}", cross.display()))
+        .arg(format!("STATIC_CC={}", clang.display()))
+        .arg(format!("DYNAMIC_CC={} -fPIC", clang.display()))
+        .arg(format!("TARGET_LD={}", clang.display()))
+        .arg(format!("TARGET_AR={} rcus", bin.join("llvm-ar").display()))
+        .arg(format!("TARGET_STRIP={}", bin.join("llvm-strip").display()))
+        .output()
+        .map_err(|e| format!("run make: {e}"))?;
+    if !out.status.success() {
+        let tail = |b: &[u8]| {
+            let s = String::from_utf8_lossy(b);
+            s.lines()
+                .rev()
+                .take(15)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        return Err(format!(
+            "luajit build failed:\n{}\n{}",
+            tail(&out.stdout),
+            tail(&out.stderr)
+        ));
+    }
+
+    fs::create_dir_all(&inc).map_err(|e| e.to_string())?;
+    fs::copy(work.join("src/libluajit.a"), &lib).map_err(|e| format!("copy libluajit.a: {e}"))?;
+    // Headers include the ones generated by buildvm during the build.
+    for entry in fs::read_dir(work.join("src")).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        if p.extension().map(|e| e == "h").unwrap_or(false) {
+            fs::copy(&p, inc.join(entry.file_name())).map_err(|e| e.to_string())?;
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+    println!("luajit: built and cached ({key})");
+    Ok((lib, inc))
+}
+
+fn patch_staged(staged: &Path, info: &AppInfo) -> Result<(), String> {
+    let gradle = staged.join("app/build.gradle.kts");
+    let text = fs::read_to_string(&gradle).map_err(|e| e.to_string())?;
+    let patched = text.replace(
+        "applicationId = \"dev.mpf.host\"",
+        &format!("applicationId = \"{}\"", info.id),
+    );
+    fs::write(&gradle, patched).map_err(|e| e.to_string())?;
+
+    let manifest = staged.join("app/src/main/AndroidManifest.xml");
+    let text = fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
+    let patched = text.replace(
+        "android:label=\"MPF\"",
+        &format!("android:label=\"{}\"", info.name),
+    );
+    fs::write(&manifest, patched).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 fn stage_android(root: &Path) -> Result<PathBuf, String> {
-    let template = template_android_dir()
-        .ok_or("could not find templates/android (set MPF_TEMPLATE_DIR)")?;
     let build_dir = root.join(".mpf/build/android");
     if build_dir.exists() {
         fs::remove_dir_all(&build_dir).map_err(|e| e.to_string())?;
     }
-    copy_dir_recursive(&template, &build_dir).map_err(|e| e.to_string())?;
+    // Embedded template first (released binaries), filesystem fallback (dev).
+    if !TEMPLATES.entries().is_empty() {
+        extract_embedded(&TEMPLATES, &build_dir)
+            .map_err(|e| format!("extract embedded template: {e}"))?;
+    } else {
+        let template = template_android_dir()
+            .ok_or("could not find templates/android (set MPF_TEMPLATE_DIR)")?;
+        copy_dir_recursive(&template, &build_dir).map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let gradlew = build_dir.join("gradlew");
+        if gradlew.is_file() {
+            let _ = fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755));
+        }
+    }
 
-    // Copy the project's Lua sources into the staged host's assets/,
-    // preserving paths relative to the project root (skip hidden dirs & native/).
+    let info = app_info(root);
+    patch_staged(&build_dir, &info)?;
+
+    // Copy the project's Lua sources into assets/, preserving relative
+    // paths (skip hidden dirs and native/).
     let assets = build_dir.join("app/src/main/assets");
     fn walk(base: &Path, dir: &Path, assets: &Path, count: &mut usize) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -491,27 +727,89 @@ fn stage_android(root: &Path) -> Result<PathBuf, String> {
     let mut lua_count = 0usize;
     walk(root, root, &assets, &mut lua_count)?;
     println!("staged Android host -> {}", build_dir.display());
-    println!("bundled {lua_count} .lua file(s) into assets/");
+    println!(
+        "bundled {lua_count} .lua file(s) into assets/ (app {} / {})",
+        info.name, info.id
+    );
     Ok(build_dir)
+}
+
+fn run_gradle(staged: &Path, release: bool, lib: &Path, inc: &Path) -> Result<(), String> {
+    let task = if release {
+        ":app:assembleRelease"
+    } else {
+        ":app:assembleDebug"
+    };
+    let gradlew = staged.join(if cfg!(windows) {
+        "gradlew.bat"
+    } else {
+        "gradlew"
+    });
+    println!("gradle: {task} ...");
+    let status = Command::new(&gradlew)
+        .arg(task)
+        .arg(format!("-PmpfLuajitLib={}", lib.display()))
+        .arg(format!("-PmpfLuajitSrc={}", inc.display()))
+        .current_dir(staged)
+        .status()
+        .map_err(|e| format!("run gradlew: {e}"))?;
+    if !status.success() {
+        return Err(format!("gradle failed with status {status}"));
+    }
+    Ok(())
+}
+
+fn build_android_full(root: &Path, release: bool) -> Result<PathBuf, String> {
+    let staged = stage_android(root)?;
+    let (lib, inc) = ensure_luajit(root)?;
+    run_gradle(&staged, release, &lib, &inc)?;
+
+    let (variant, apk_name) = if release {
+        ("release", "app-release-unsigned.apk")
+    } else {
+        ("debug", "app-debug.apk")
+    };
+    let built = staged
+        .join("app/build/outputs/apk")
+        .join(variant)
+        .join(apk_name);
+    if !built.is_file() {
+        return Err(format!("expected APK not found at {}", built.display()));
+    }
+    let info = app_info(root);
+    let out_dir = root.join(".mpf/out");
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let out = out_dir.join(format!("{}-{}.apk", info.name, variant));
+    fs::copy(&built, &out).map_err(|e| format!("copy APK: {e}"))?;
+    println!("apk: {}", out.display());
+    Ok(out)
 }
 
 fn cmd_build(args: &[String]) -> i32 {
     if args.first().map(|s| s.as_str()) != Some("android") {
-        eprintln!("usage: mpf build android [--dry-run]");
+        eprintln!("usage: mpf build android [--release] [--dry-run]");
         return 2;
     }
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let release = args.iter().any(|a| a == "--release");
     let Some((root, _)) = project_manifest() else {
         eprintln!("mpf: no mpf.toml found (run inside a project)");
         return 1;
     };
-    match stage_android(&root) {
-        Ok(_) => {
-            println!("\nStep 1 stops here: staging only.");
-            println!("APK compilation (Gradle + NDK cross-build of LuaJIT) is wired");
-            println!("in when we build on a proper build machine / CI — it is not run");
-            println!("from this dev environment. See docs/ARCHITECTURE.md.");
-            0
-        }
+    if dry_run {
+        return match stage_android(&root) {
+            Ok(_) => {
+                println!("\n--dry-run: staging only, no LuaJIT/Gradle compile.");
+                0
+            }
+            Err(e) => {
+                eprintln!("mpf: build failed: {e}");
+                1
+            }
+        };
+    }
+    match build_android_full(&root, release) {
+        Ok(_) => 0,
         Err(e) => {
             eprintln!("mpf: build failed: {e}");
             1
@@ -528,30 +826,41 @@ fn cmd_run(args: &[String]) -> i32 {
         eprintln!("mpf: no mpf.toml found (run inside a project)");
         return 1;
     };
-    if let Err(e) = stage_android(&root) {
-        eprintln!("mpf: run failed: {e}");
+    let apk = match build_android_full(&root, false) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mpf: build failed: {e}");
+            return 1;
+        }
+    };
+    let Some(out) = run_output("adb", &["devices"]) else {
+        eprintln!("mpf: adb not found — run `mpf doctor`");
+        return 1;
+    };
+    if !out.lines().any(|l| l.ends_with("\tdevice")) {
+        eprintln!("mpf: no connected Android device/emulator (adb devices).");
         return 1;
     }
-    match run_output("adb", &["devices"]) {
-        Some(out) => {
-            let devices: Vec<&str> = out
-                .lines()
-                .filter(|l| l.ends_with("\tdevice") || l.ends_with("\tunauthorized"))
-                .collect();
-            if devices.is_empty() {
-                println!("\nno Android device/emulator connected (adb devices is empty).");
-                println!("connect a device or start an emulator, then re-run.");
-            } else {
-                for d in &devices {
-                    println!("device: {d}");
-                }
-                println!("\ndevice found. APK install/launch wiring lands with the");
-                println!("Gradle build step (Step 1b, on a build machine).");
-            }
-            0
+    let status = Command::new("adb")
+        .args(["install", "-r"])
+        .arg(&apk)
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        _ => {
+            eprintln!("mpf: adb install failed");
+            return 1;
         }
-        None => {
-            eprintln!("mpf: adb not found — run `mpf doctor`");
+    }
+    let info = app_info(&root);
+    let activity = format!("{}/dev.mpf.host.MainActivity", info.id);
+    let status = Command::new("adb")
+        .args(["shell", "am", "start", "-n", &activity])
+        .status();
+    match status {
+        Ok(s) if s.success() => 0,
+        _ => {
+            eprintln!("mpf: could not launch {activity}");
             1
         }
     }

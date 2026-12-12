@@ -1,0 +1,77 @@
+name: Release CLI
+
+# Builds the mpf CLI and publishes it as a GitHub Release asset.
+# The APK workflow (build-rawkit-apk.yml) downloads this binary and builds
+# apps with it — the CLI is the only thing that produces APKs.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.2.0 (blank = Cargo.toml version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          v="${{ inputs.version }}"
+          if [ -z "$v" ]; then
+            v=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo (latest-only)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mpf-rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            mpf-rust-${{ runner.os }}-
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package asset
+        run: |
+          cp target/release/mpf mpf-linux-x86_64
+          chmod +x mpf-linux-x86_64
+          sha256sum mpf-linux-x86_64 > mpf-linux-x86_64.sha256
+          ./mpf-linux-x86_64 --version
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: mpf CLI ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            mpf-linux-x86_64
+            mpf-linux-x86_64.sha256
+
+      - name: Prune older Rust caches
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh cache list --limit 200 --json id,key \
+            --jq -r '.[] | select(.key | startswith("mpf-rust-")) | .id' \
+          | while read -r id; do gh cache delete "$id" || true; done

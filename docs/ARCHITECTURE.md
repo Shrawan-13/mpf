@@ -68,10 +68,27 @@ future steps don't re-litigate them.
 - Handshake: client reports project id + native module hashes; server
   verifies against expected and triggers a client rebuild on mismatch.
 
-## 5. Build environment constraint (Step 1)
+## 5. Builds happen in CI, driven by the released CLI
 
-APKs are **not compiled on the framework dev machine**. `mpf build android`
-in Step 1 only *stages* (template copy + Lua bundling into assets).
-Gradle + NDK compilation and device install run on the user's machine /
-CI in Step 1b. The template pins Gradle 8.10.2 / AGP 8.7.3 / Kotlin 2.0.21;
-the wrapper jar is vendored in the template.
+APKs are **not compiled on the framework dev machine** (`--dry-run` is the
+local mode). The pipeline is:
+
+1. `release-cli.yml` (manual) builds the Rust CLI and publishes it as a
+   GitHub Release asset (`mpf-linux-x86_64` + sha256). The binary is
+   self-contained: the Android template and LuaJIT sources are embedded
+   via `include_dir` at compile time.
+2. `build-rawkit-apk.yml` (manual) downloads the CLI from Releases and
+   runs `mpf build android` inside `rawkit/` — nothing else builds the APK.
+   The CLI stages the template (patching applicationId/label from
+   `mpf.toml`), cross-compiles LuaJIT for arm64-v8a/API 26 with the NDK
+   clang (upstream Makefile recipe), runs the vendored Gradle wrapper
+   (Gradle 8.10.2 / AGP 8.7.3 / Kotlin 2.0.21), and copies the APK to
+   `.mpf/out/`.
+3. `rust.yml` runs fmt+build+test on every push/PR.
+
+Caching (all latest-only): cache keys embed `github.run_id` with
+restore-keys prefixes, so each run restores the previous job's entry and
+saves a fresh one; a final step deletes every older `mpf-*` cache, leaving
+exactly the newest. Cached: Cargo registry+target, Gradle caches, the NDK
+tree, and the CLI's LuaJIT cross-build output (`.mpf/cache`, keyed inside
+the CLI by a hash of the LuaJIT sources + ABI/API).

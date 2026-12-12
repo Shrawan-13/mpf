@@ -21,7 +21,14 @@ android {
         }
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-DMPF_STEP1=1")
+                // Injected by the mpf CLI: prebuilt libluajit.a per ABI +
+                // the LuaJIT headers dir. See cpp/CMakeLists.txt.
+                val luajitLib = providers.gradleProperty("mpfLuajitLib").orNull ?: ""
+                val luajitSrc = providers.gradleProperty("mpfLuajitSrc").orNull ?: ""
+                cppFlags += listOf(
+                    "-DMPF_LUAJIT_LIB=$luajitLib",
+                    "-DMPF_LUAJIT_SRC=$luajitSrc",
+                )
             }
         }
     }

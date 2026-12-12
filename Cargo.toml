@@ -9,5 +9,8 @@ license = "MIT"
 name = "mpf"
 path = "src/main.rs"
 
+[dependencies]
+include_dir = "0.7"
+
 [profile.release]
 opt-level = 2
