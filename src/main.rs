@@ -17,10 +17,17 @@
 //! end users / CI — framework development happens with `--dry-run` here.
 
 use include_dir::{include_dir, Dir};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -29,6 +36,11 @@ static TEMPLATES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/templates/android"
 
 /// Vendored LuaJIT sources (Makefile + src + dynasm), embedded likewise.
 static LUAJIT: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/third_party/luajit");
+
+/// First-party @mpf/dev-client package, embedded in the CLI until the
+/// package registry lands. Extracted into a build ONLY for dev-client
+/// builds of projects that declare it under [dev-dependencies].
+static DEV_CLIENT_PKG: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/packages/dev-client");
 
 /// Step 1 target: single ABI / API level (matches template minSdk 26).
 const ABI: &str = "arm64-v8a";
@@ -74,7 +86,7 @@ fn print_help() {
          \x20 mpf pkg remove <name>\n\
          \x20 mpf pkg list\n\
          \x20 mpf doctor                 check toolchain\n\
-         \x20 mpf build android [--release] [--dry-run]\n\
+         \x20 mpf build android [--release] [--dev-client] [--dry-run]\n\
          \x20 mpf run android\n\
          \x20 mpf upgrade [--check]      upgrade this CLI to the latest release\n\
          \x20 mpf dev                    hot-reload dev session (@mpf/dev-client pkg)\n\
@@ -736,6 +748,70 @@ fn stage_android(root: &Path) -> Result<PathBuf, String> {
     Ok(build_dir)
 }
 
+/// Apply the @mpf/dev-client package to a staged host: copy its Kotlin
+/// sources in, drop the dev-client.flag asset (MainActivity delegates to
+/// the package activity when present), and merge INTERNET permission +
+/// the activity declaration into the manifest. Only ever called for
+/// dev-client builds of projects that declare the package.
+fn apply_dev_client(staged: &Path) -> Result<(), String> {
+    let src_dir = DEV_CLIENT_PKG
+        .get_dir("android")
+        .ok_or("embedded @mpf/dev-client package is missing its android/ sources")?;
+    let dest = staged.join("app/src/main/java/dev/mpf/devclient");
+    extract_embedded(src_dir, &dest).map_err(|e| format!("extract dev-client sources: {e}"))?;
+
+    let assets = staged.join("app/src/main/assets");
+    fs::create_dir_all(&assets).map_err(|e| e.to_string())?;
+    fs::write(assets.join("dev-client.flag"), "mpf dev-client\n").map_err(|e| e.to_string())?;
+
+    let manifest_path = staged.join("app/src/main/AndroidManifest.xml");
+    let text = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let mut text = text.replace(
+        "<application\n",
+        "<uses-permission android:name=\"android.permission.INTERNET\" />\n\n    <application\n",
+    );
+    let activity = "        <activity\n            android:name=\"dev.mpf.devclient.DevClientActivity\"\n            android:exported=\"false\" />\n    </application>";
+    text = text.replace("</application>", activity);
+    fs::write(&manifest_path, text).map_err(|e| e.to_string())?;
+    println!("dev-client: @mpf/dev-client package applied to staged host");
+    Ok(())
+}
+
+fn install_and_launch(apk: &Path, app_id: &str) -> Result<(), String> {
+    let Some(out) = run_output("adb", &["devices"]) else {
+        return Err("adb not found — run `mpf doctor`".to_string());
+    };
+    if !out.lines().any(|l| l.ends_with("\tdevice")) {
+        return Err("no connected Android device/emulator (adb devices)".to_string());
+    }
+    let status = Command::new("adb")
+        .args(["install", "-r"])
+        .arg(apk)
+        .status()
+        .map_err(|e| format!("adb install: {e}"))?;
+    if !status.success() {
+        return Err("adb install failed".to_string());
+    }
+    let activity = format!("{app_id}/dev.mpf.host.MainActivity");
+    let status = Command::new("adb")
+        .args(["shell", "am", "start", "-n", &activity])
+        .status()
+        .map_err(|e| format!("adb launch: {e}"))?;
+    if !status.success() {
+        return Err(format!("could not launch {activity}"));
+    }
+    Ok(())
+}
+
+fn require_dev_client(m: &Manifest) -> Result<(), String> {
+    if m.has_dev_client() {
+        Ok(())
+    } else {
+        Err("@mpf/dev-client is not in [dev-dependencies]. install it with:\n  mpf pkg add @mpf/dev-client --dev\nthen re-run."
+            .to_string())
+    }
+}
+
 fn run_gradle(staged: &Path, release: bool, lib: &Path, inc: &Path) -> Result<(), String> {
     let task = if release {
         ":app:assembleRelease"
@@ -761,8 +837,11 @@ fn run_gradle(staged: &Path, release: bool, lib: &Path, inc: &Path) -> Result<()
     Ok(())
 }
 
-fn build_android_full(root: &Path, release: bool) -> Result<PathBuf, String> {
+fn build_android_full(root: &Path, release: bool, dev_client: bool) -> Result<PathBuf, String> {
     let staged = stage_android(root)?;
+    if dev_client {
+        apply_dev_client(&staged)?;
+    }
     let (lib, inc) = ensure_luajit(root)?;
     run_gradle(&staged, release, &lib, &inc)?;
 
@@ -789,28 +868,40 @@ fn build_android_full(root: &Path, release: bool) -> Result<PathBuf, String> {
 
 fn cmd_build(args: &[String]) -> i32 {
     if args.first().map(|s| s.as_str()) != Some("android") {
-        eprintln!("usage: mpf build android [--release] [--dry-run]");
+        eprintln!("usage: mpf build android [--release] [--dev-client] [--dry-run]");
         return 2;
     }
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let release = args.iter().any(|a| a == "--release");
-    let Some((root, _)) = project_manifest() else {
+    let dev_client = args.iter().any(|a| a == "--dev-client");
+    let Some((root, manifest)) = project_manifest() else {
         eprintln!("mpf: no mpf.toml found (run inside a project)");
         return 1;
     };
+    if dev_client {
+        if let Err(e) = require_dev_client(&manifest) {
+            eprintln!("mpf: {e}");
+            return 1;
+        }
+    }
     if dry_run {
-        return match stage_android(&root) {
-            Ok(_) => {
-                println!("\n--dry-run: staging only, no LuaJIT/Gradle compile.");
-                0
-            }
+        let staged = match stage_android(&root) {
+            Ok(p) => p,
             Err(e) => {
                 eprintln!("mpf: build failed: {e}");
-                1
+                return 1;
             }
         };
+        if dev_client {
+            if let Err(e) = apply_dev_client(&staged) {
+                eprintln!("mpf: build failed: {e}");
+                return 1;
+            }
+        }
+        println!("\n--dry-run: staging only, no LuaJIT/Gradle compile.");
+        return 0;
     }
-    match build_android_full(&root, release) {
+    match build_android_full(&root, release, dev_client) {
         Ok(_) => 0,
         Err(e) => {
             eprintln!("mpf: build failed: {e}");
@@ -821,48 +912,32 @@ fn cmd_build(args: &[String]) -> i32 {
 
 fn cmd_run(args: &[String]) -> i32 {
     if args.first().map(|s| s.as_str()) != Some("android") {
-        eprintln!("usage: mpf run android");
+        eprintln!("usage: mpf run android [--dev-client]");
         return 2;
     }
-    let Some((root, _)) = project_manifest() else {
+    let dev_client = args.iter().any(|a| a == "--dev-client");
+    let Some((root, manifest)) = project_manifest() else {
         eprintln!("mpf: no mpf.toml found (run inside a project)");
         return 1;
     };
-    let apk = match build_android_full(&root, false) {
+    if dev_client {
+        if let Err(e) = require_dev_client(&manifest) {
+            eprintln!("mpf: {e}");
+            return 1;
+        }
+    }
+    let apk = match build_android_full(&root, false, dev_client) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("mpf: build failed: {e}");
             return 1;
         }
     };
-    let Some(out) = run_output("adb", &["devices"]) else {
-        eprintln!("mpf: adb not found — run `mpf doctor`");
-        return 1;
-    };
-    if !out.lines().any(|l| l.ends_with("\tdevice")) {
-        eprintln!("mpf: no connected Android device/emulator (adb devices).");
-        return 1;
-    }
-    let status = Command::new("adb")
-        .args(["install", "-r"])
-        .arg(&apk)
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        _ => {
-            eprintln!("mpf: adb install failed");
-            return 1;
-        }
-    }
     let info = app_info(&root);
-    let activity = format!("{}/dev.mpf.host.MainActivity", info.id);
-    let status = Command::new("adb")
-        .args(["shell", "am", "start", "-n", &activity])
-        .status();
-    match status {
-        Ok(s) if s.success() => 0,
-        _ => {
-            eprintln!("mpf: could not launch {activity}");
+    match install_and_launch(&apk, &info.id) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("mpf: {e}");
             1
         }
     }
@@ -1121,22 +1196,349 @@ mod tests {
     }
 }
 
-fn cmd_dev(_args: &[String]) -> i32 {
-    let Some((_, m)) = project_manifest() else {
+// ---------- dev server (@mpf/dev-client package behaviour, gated) ----------
+//
+// Protocol v1: newline-delimited JSON over TCP (see
+// packages/dev-client/android/DevClientActivity.kt for the client side).
+// The server only ever serves projects that declare @mpf/dev-client.
+
+const DEV_DEFAULT_PORT: u16 = 8765;
+
+fn collect_lua_files(root: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name.starts_with('.') || name == "native" || name == "target" {
+                    continue;
+                }
+                walk(base, &path, out);
+            } else if path.extension().map(|e| e == "lua").unwrap_or(false) {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    let text = fs::read(&path)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
+                    out.insert(rel, text);
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn files_json(files: &BTreeMap<String, String>) -> String {
+    let parts: Vec<String> = files
+        .iter()
+        .map(|(k, v)| format!("\"{}\":\"{}\"", json_escape(k), json_escape(v)))
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn bundle_message(
+    kind: &str,
+    bundle_id: u64,
+    entry: &str,
+    files: &BTreeMap<String, String>,
+    deleted: &[String],
+) -> String {
+    let deleted_json: Vec<String> = deleted
+        .iter()
+        .map(|d| format!("\"{}\"", json_escape(d)))
+        .collect();
+    format!(
+        "{{\"type\":\"{kind}\",\"bundleId\":{bundle_id},\"entry\":\"{}\",\"files\":{},\"deleted\":[{}]}}",
+        json_escape(entry),
+        files_json(files),
+        deleted_json.join(",")
+    )
+}
+
+fn broadcast(clients: &Arc<Mutex<Vec<TcpStream>>>, msg: &str) {
+    let mut guard = clients.lock().unwrap();
+    guard.retain_mut(|stream| {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(msg.as_bytes()).is_ok() && stream.write_all(b"\n").is_ok()
+    });
+}
+
+fn json_u64_value(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let at = json.find(&needle)?;
+    let rest = &json[at + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn lan_ip() -> String {
+    // UDP "connect" reveals the primary LAN address without sending traffic.
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn dev_client_thread(
+    stream: TcpStream,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+    files: Arc<Mutex<BTreeMap<String, String>>>,
+    bundle_id: Arc<AtomicU64>,
+    entry: String,
+) {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "?".into());
+    let _ = stream.set_nodelay(true);
+    let Ok(mut write_half) = stream.try_clone() else {
+        return;
+    };
+    {
+        let mut guard = clients.lock().unwrap();
+        guard.push(write_half.try_clone().unwrap_or_else(|_| {
+            // fall back: a disconnected placeholder is filtered by broadcast
+            stream.try_clone().expect("clone stream")
+        }));
+    }
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Some(kind) = json_string_value(&line, "type") else {
+            continue;
+        };
+        match kind.as_str() {
+            "hello" => {
+                let project = json_string_value(&line, "project").unwrap_or_else(|| "?".into());
+                let proto = json_u64_value(&line, "protocol").unwrap_or(0);
+                println!("[dev] {peer} connected (project: {project}, protocol: {proto})");
+                if proto != 1 {
+                    println!("[dev] warning: unexpected protocol {proto}, expected 1");
+                }
+                let snapshot = files.lock().unwrap().clone();
+                let msg = bundle_message(
+                    "welcome",
+                    bundle_id.load(Ordering::SeqCst),
+                    &entry,
+                    &snapshot,
+                    &[],
+                );
+                if write_half.write_all(msg.as_bytes()).is_err()
+                    || write_half.write_all(b"\n").is_err()
+                {
+                    break;
+                }
+                println!(
+                    "[dev] sent welcome bundle #{} ({} lua file(s))",
+                    bundle_id.load(Ordering::SeqCst),
+                    snapshot.len()
+                );
+            }
+            "applied" => {
+                let id = json_u64_value(&line, "bundleId").unwrap_or(0);
+                let ok = line.contains("\"ok\":true") || line.contains("\"ok\": true");
+                if ok {
+                    println!("[dev] device applied bundle #{id} OK");
+                } else {
+                    let err = json_string_value(&line, "error")
+                        .unwrap_or_else(|| "(no error detail)".into());
+                    println!("[dev] device reported ERROR on bundle #{id}: {err}");
+                }
+            }
+            other => println!("[dev] {peer} sent unknown message type '{other}'"),
+        }
+    }
+    println!("[dev] {peer} disconnected");
+}
+
+fn dev_watcher_thread(
+    root: PathBuf,
+    files: Arc<Mutex<BTreeMap<String, String>>>,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+    bundle_id: Arc<AtomicU64>,
+    entry: String,
+) {
+    loop {
+        thread::sleep(Duration::from_millis(400));
+        let current = collect_lua_files(&root);
+        let changed: bool = {
+            let guard = files.lock().unwrap();
+            *guard != current
+        };
+        if !changed {
+            continue;
+        }
+        // debounce: let the editor finish writing
+        thread::sleep(Duration::from_millis(300));
+        let current = collect_lua_files(&root);
+
+        let (diff, deleted): (BTreeMap<String, String>, Vec<String>) = {
+            let guard = files.lock().unwrap();
+            let diff: BTreeMap<String, String> = current
+                .iter()
+                .filter(|(k, v)| guard.get(*k) != Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let deleted: Vec<String> = guard
+                .keys()
+                .filter(|k| !current.contains_key(*k))
+                .cloned()
+                .collect();
+            (diff, deleted)
+        };
+        if diff.is_empty() && deleted.is_empty() {
+            continue;
+        }
+        {
+            let mut guard = files.lock().unwrap();
+            *guard = current.clone();
+        }
+        let id = bundle_id.fetch_add(1, Ordering::SeqCst) + 1;
+        println!(
+            "[dev] bundle #{id}: {} changed, {} deleted -> reloading connected device(s)",
+            diff.len(),
+            deleted.len()
+        );
+        let msg = bundle_message("reload", id, &entry, &diff, &deleted);
+        broadcast(&clients, &msg);
+    }
+}
+
+fn cmd_dev(args: &[String]) -> i32 {
+    let Some((root, manifest)) = project_manifest() else {
         eprintln!("mpf: no mpf.toml found (run inside a project)");
         return 1;
     };
-    if !m.has_dev_client() {
+    if let Err(e) = require_dev_client(&manifest) {
         eprintln!("mpf: the dev server is provided by the @mpf/dev-client package,");
-        eprintln!("     which is not installed in this project.");
-        eprintln!();
-        eprintln!("install it (dev-only, excluded from release builds):");
-        eprintln!("  mpf pkg add @mpf/dev-client --dev");
-        eprintln!("then run: mpf dev");
+        eprintln!("     which is not installed in this project.\n");
+        eprintln!("{e}");
         return 1;
     }
-    println!("mpf dev: @mpf/dev-client package detected.");
-    println!("custom dev client build + hot-reload server arrive with that package");
-    println!("(Step 3). The core CLI stays out of dev-client behaviour by design.");
+
+    let skip_build = args.iter().any(|a| a == "--skip-build");
+    let mut port: u16 = DEV_DEFAULT_PORT;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--port" {
+            if let Some(v) = args.get(i + 1) {
+                port = v.parse().unwrap_or(DEV_DEFAULT_PORT);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+
+    let info = app_info(&root);
+    let entry =
+        toml_value(&manifest.text, "app", "entry").unwrap_or_else(|| "main.lua".to_string());
+
+    if skip_build {
+        println!("[dev] --skip-build: serving Lua only (no client build/install)");
+    } else {
+        println!(
+            "[dev] building custom dev client for {} (+ @mpf/dev-client) ...",
+            info.name
+        );
+        let apk = match build_android_full(&root, false, true) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("mpf dev: build failed: {e}");
+                return 1;
+            }
+        };
+        // USB/emulator: forward the port so the client's 127.0.0.1 default works.
+        let _ = Command::new("adb")
+            .args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")])
+            .status();
+        println!("[dev] adb reverse tcp:{port} set (best effort)");
+        if let Err(e) = install_and_launch(&apk, &info.id) {
+            eprintln!("mpf dev: {e}");
+            eprintln!("[dev] continuing anyway: server will wait for a connection.");
+            eprintln!("[dev] install manually: adb install -r {}", apk.display());
+        } else {
+            println!("[dev] dev client installed and launched");
+        }
+    }
+
+    let files = Arc::new(Mutex::new(collect_lua_files(&root)));
+    let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let bundle_id = Arc::new(AtomicU64::new(1));
+
+    let watcher_files = files.clone();
+    let watcher_clients = clients.clone();
+    let watcher_bundle = bundle_id.clone();
+    let watcher_entry = entry.clone();
+    let watcher_root = root.clone();
+    thread::spawn(move || {
+        dev_watcher_thread(
+            watcher_root,
+            watcher_files,
+            watcher_clients,
+            watcher_bundle,
+            watcher_entry,
+        )
+    });
+
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("mpf dev: cannot bind port {port}: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "\n[dev] MPF dev server for '{}' listening on port {port}",
+        info.name
+    );
+    println!("[dev] USB/emulator: the dev client connects to 127.0.0.1:{port} (adb reverse)");
+    println!(
+        "[dev] Wi-Fi device:  enter {}:{port} in the dev client",
+        lan_ip()
+    );
+    println!(
+        "[dev] watching {} ({} lua file(s)); edit a .lua file and save.",
+        root.display(),
+        files.lock().unwrap().len()
+    );
+    println!("[dev] Ctrl-C to stop.\n");
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => {
+                let c = clients.clone();
+                let f = files.clone();
+                let b = bundle_id.clone();
+                let e = entry.clone();
+                thread::spawn(move || dev_client_thread(s, c, f, b, e));
+            }
+            Err(e) => eprintln!("[dev] accept error: {e}"),
+        }
+    }
     0
 }

@@ -10,6 +10,7 @@
  */
 #include <jni.h>
 #include <android/log.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,15 +52,33 @@ static int mpf_print(lua_State *L) {
     return 0;
 }
 
-/* Run source in a fresh LuaJIT state. Returns a malloc'd string:
- * the chunk's return value, or "MPF: error: ..." on failure. */
-static char *mpf_run_source(const char *source) {
+/* Run source in a fresh LuaJIT state. When bundle_dir is non-NULL it is
+ * prepended to package.path so `require("a.b")` resolves to
+ * <bundle_dir>/a/b.lua (used by the dev-client hot-reload path).
+ * Returns a malloc'd string: the chunk's return value, or
+ * "MPF: error: ..." on failure. */
+static char *mpf_run_source(const char *source, const char *bundle_dir) {
     lua_State *L = luaL_newstate();
     if (!L) return strdup("MPF: error: could not create LuaJIT state");
 
     luaL_openlibs(L);
     lua_pushcfunction(L, mpf_print);
     lua_setglobal(L, "print");
+
+    if (bundle_dir) {
+        lua_getglobal(L, "package");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "path");
+            const char *old = lua_tostring(L, -1);
+            char *path = (char *)malloc(strlen(bundle_dir) + strlen(old ? old : "") + 8);
+            sprintf(path, "%s/?.lua;%s", bundle_dir, old ? old : "");
+            lua_pop(L, 1);
+            lua_pushstring(L, path);
+            lua_setfield(L, -2, "path");
+            free(path);
+        }
+        lua_pop(L, 1);
+    }
 
     int status = luaL_loadstring(L, source);
     if (status == 0) {
@@ -88,8 +107,51 @@ Java_dev_mpf_host_NativeBridge_runLua(JNIEnv *env, jobject thiz, jstring source)
     const char *src = (*env)->GetStringUTFChars(env, source, NULL);
     if (!src) return (*env)->NewStringUTF(env, "MPF: error: bad input string");
 
-    char *result = mpf_run_source(src);
+    char *result = mpf_run_source(src, NULL);
     (*env)->ReleaseStringUTFChars(env, source, src);
+
+    jstring out = (*env)->NewStringUTF(env, result ? result : "");
+    free(result);
+    return out;
+}
+
+/* Read a whole file; returns malloc'd buffer or NULL. */
+static char *read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 0) { fclose(f); return NULL; }
+    char *buf = (char *)malloc(size + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t read = fread(buf, 1, size, f);
+    buf[read] = '\0';
+    fclose(f);
+    return buf;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_mpf_host_NativeBridge_runLuaFile(JNIEnv *env, jobject thiz, jstring path) {
+    (void)thiz;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!p) return (*env)->NewStringUTF(env, "MPF: error: bad path string");
+
+    char *source = read_file(p);
+    char *result;
+    if (!source) {
+        result = (char *)malloc(strlen(p) + 32);
+        sprintf(result, "MPF: error: cannot read %s", p);
+    } else {
+        /* bundle dir = dirname(path), for require() resolution */
+        char *dir = strdup(p);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = '\0'; else strcpy(dir, ".");
+        result = mpf_run_source(source, dir);
+        free(dir);
+        free(source);
+    }
+    (*env)->ReleaseStringUTFChars(env, path, p);
 
     jstring out = (*env)->NewStringUTF(env, result ? result : "");
     free(result);

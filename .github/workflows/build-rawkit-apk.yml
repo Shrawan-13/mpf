@@ -18,6 +18,11 @@ on:
         options:
           - debug
           - release
+      dev_client:
+        description: "Build custom dev client (@mpf/dev-client package baked in)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -104,16 +109,16 @@ jobs:
         env:
           MPF_CACHE_DIR: ${{ github.workspace }}/rawkit/.mpf/cache
         run: |
-          if [ "${{ inputs.variant }}" = "release" ]; then
-            mpf build android --release
-          else
-            mpf build android
-          fi
+          args="mpf build android"
+          if [ "${{ inputs.variant }}" = "release" ]; then args="$args --release"; fi
+          if [ "${{ inputs.dev_client }}" = "true" ]; then args="$args --dev-client"; fi
+          echo "running: $args"
+          $args
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rawkit-${{ inputs.variant }}
+          name: rawkit-${{ inputs.variant }}${{ inputs.dev_client && '-devclient' || '' }}
           path: rawkit/.mpf/out/*.apk
           if-no-files-found: error
 

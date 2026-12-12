@@ -1,0 +1,16 @@
+# @mpf/dev-client — first-party package manifest (embedded in the mpf CLI
+# until the package registry lands; extracted into a build only when the
+# project declares it under [dev-dependencies] and the build is a
+# dev-client build: `mpf build android --dev-client` / `mpf dev`).
+
+[package]
+name = "@mpf/dev-client"
+version = "0.3.0"
+dev_only = true
+
+[android]
+# Kotlin sources copied into the app module at dev-client build time.
+sources = ["android/*.kt"]
+# Permissions / activities merged into the staged manifest by the CLI.
+permissions = ["android.permission.INTERNET"]
+activities = ["dev.mpf.devclient.DevClientActivity"]
