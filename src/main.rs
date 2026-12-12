@@ -67,6 +67,7 @@ fn run(args: &[String]) -> i32 {
         Some("build") => cmd_build(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         Some("upgrade") => cmd_upgrade(&args[1..]),
+        Some("server") => cmd_server(&args[1..]),
         Some("dev") => cmd_dev(&args[1..]),
         Some(other) => {
             eprintln!("mpf: unknown command '{other}'\n");
@@ -89,7 +90,8 @@ fn print_help() {
          \x20 mpf build android [--release] [--dev-client] [--dry-run]\n\
          \x20 mpf run android\n\
          \x20 mpf upgrade [--check]      upgrade this CLI to the latest release\n\
-         \x20 mpf dev                    hot-reload dev session (@mpf/dev-client pkg)\n\
+         \x20 mpf dev                    build dev client + start dev server\n\
+         \x20 mpf server [--port N]      dev server only (no build/install)\n\
          \x20 mpf --version\n"
     );
 }
@@ -113,6 +115,17 @@ fn run_output(prog: &str, args: &[&str]) -> Option<String> {
         } else {
             Some(err.lines().next().unwrap_or("").to_string())
         }
+    }
+}
+
+/// Full stdout (no first-line truncation — for multi-line outputs like
+/// `adb devices`, where truncating breaks device detection).
+fn run_output_full(prog: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(prog).args(args).output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
     }
 }
 
@@ -778,7 +791,7 @@ fn apply_dev_client(staged: &Path) -> Result<(), String> {
 }
 
 fn install_and_launch(apk: &Path, app_id: &str) -> Result<(), String> {
-    let Some(out) = run_output("adb", &["devices"]) else {
+    let Some(out) = run_output_full("adb", &["devices"]) else {
         return Err("adb not found — run `mpf doctor`".to_string());
     };
     if !out.lines().any(|l| l.ends_with("\tdevice")) {
@@ -1304,6 +1317,70 @@ fn lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+/// All plausible LAN IPv4 addresses of this machine. The single
+/// UDP-route guess (lan_ip) is often a VPN/docker interface the phone
+/// cannot reach, so we list every interface address from `hostname -I`.
+fn lan_ips() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    if let Some(out) = run_output_full("hostname", &["-I"]) {
+        for tok in out.split_whitespace() {
+            if tok.contains('.')
+                && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && !ips.iter().any(|x| x == tok)
+            {
+                ips.push(tok.to_string());
+            }
+        }
+    }
+    let primary = lan_ip();
+    if !ips.iter().any(|x| *x == primary) {
+        ips.insert(0, primary);
+    }
+    ips
+}
+
+/// `adb reverse` for every connected device/emulator, run AFTER the
+/// server is listening. Without this, the phone dialing 127.0.0.1:<port>
+/// reaches its own loopback where nothing listens (ECONNREFUSED).
+fn setup_adb_reverse(port: u16) {
+    let Some(out) = run_output_full("adb", &["devices"]) else {
+        println!("[dev] adb not found — USB reverse skipped (Wi-Fi still works)");
+        return;
+    };
+    let serials: Vec<String> = out
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split_whitespace();
+            let serial = p.next()?;
+            let state = p.next()?;
+            (state == "device").then(|| serial.to_string())
+        })
+        .collect();
+    if serials.is_empty() {
+        println!(
+            "[dev] no adb device/emulator found — USB reverse skipped (connect one, or use Wi-Fi)"
+        );
+        return;
+    }
+    for serial in &serials {
+        let st = Command::new("adb")
+            .args([
+                "-s",
+                serial,
+                "reverse",
+                &format!("tcp:{port}"),
+                &format!("tcp:{port}"),
+            ])
+            .status();
+        match st {
+            Ok(s) if s.success() => println!(
+                "[dev] adb reverse tcp:{port} set for {serial} (USB: dial 127.0.0.1:{port})"
+            ),
+            _ => println!("[dev] adb reverse failed for {serial}"),
+        }
+    }
+}
+
 fn dev_client_thread(
     stream: TcpStream,
     clients: Arc<Mutex<Vec<TcpStream>>>,
@@ -1472,11 +1549,6 @@ fn cmd_dev(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        // USB/emulator: forward the port so the client's 127.0.0.1 default works.
-        let _ = Command::new("adb")
-            .args(["reverse", &format!("tcp:{port}"), &format!("tcp:{port}")])
-            .status();
-        println!("[dev] adb reverse tcp:{port} set (best effort)");
         if let Err(e) = install_and_launch(&apk, &info.id) {
             eprintln!("mpf dev: {e}");
             eprintln!("[dev] continuing anyway: server will wait for a connection.");
@@ -1486,15 +1558,56 @@ fn cmd_dev(args: &[String]) -> i32 {
         }
     }
 
-    let files = Arc::new(Mutex::new(collect_lua_files(&root)));
+    run_dev_server(&root, &info, &entry, port)
+}
+
+/// Parse `--port N` from dev/server args.
+fn parse_dev_port(args: &[String]) -> u16 {
+    let mut port = DEV_DEFAULT_PORT;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--port" {
+            if let Some(v) = args.get(i + 1) {
+                port = v.parse().unwrap_or(DEV_DEFAULT_PORT);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    port
+}
+
+/// `mpf server` — just the dev server. No build, no install. Always sets
+/// up `adb reverse` for connected devices once listening.
+fn cmd_server(args: &[String]) -> i32 {
+    let Some((root, manifest)) = project_manifest() else {
+        eprintln!("mpf: no mpf.toml found (run inside a project)");
+        return 1;
+    };
+    if let Err(e) = require_dev_client(&manifest) {
+        eprintln!("mpf: the dev server is provided by the @mpf/dev-client package,");
+        eprintln!("     which is not installed in this project.\n");
+        eprintln!("{e}");
+        return 1;
+    }
+    let port = parse_dev_port(args);
+    let info = app_info(&root);
+    let entry =
+        toml_value(&manifest.text, "app", "entry").unwrap_or_else(|| "main.lua".to_string());
+    println!("[server] dev server only (no build/install). Ctrl-C to stop.\n");
+    run_dev_server(&root, &info, &entry, port)
+}
+
+fn run_dev_server(root: &Path, info: &AppInfo, entry: &str, port: u16) -> i32 {
+    let files = Arc::new(Mutex::new(collect_lua_files(root)));
     let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
     let bundle_id = Arc::new(AtomicU64::new(1));
 
     let watcher_files = files.clone();
     let watcher_clients = clients.clone();
     let watcher_bundle = bundle_id.clone();
-    let watcher_entry = entry.clone();
-    let watcher_root = root.clone();
+    let watcher_entry = entry.to_string();
+    let watcher_root = root.to_path_buf();
     thread::spawn(move || {
         dev_watcher_thread(
             watcher_root,
@@ -1512,14 +1625,27 @@ fn cmd_dev(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    // AFTER listening: USB forwarding must exist whenever the user taps
+    // Connect, including for `mpf dev --skip-build` and `mpf server`.
+    setup_adb_reverse(port);
+
     println!(
         "\n[dev] MPF dev server for '{}' listening on port {port}",
         info.name
     );
-    println!("[dev] USB/emulator: the dev client connects to 127.0.0.1:{port} (adb reverse)");
+    println!("[dev] USB/emulator: in the dev client dial 127.0.0.1:{port} (adb reverse)");
     println!(
-        "[dev] Wi-Fi device:  enter {}:{port} in the dev client",
-        lan_ip()
+        "[dev] Wi-Fi: phone must be on the SAME network; dial one of: {}",
+        lan_ips()
+            .iter()
+            .map(|ip| format!("{ip}:{port}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "[dev] if Wi-Fi says unreachable: allow inbound TCP {port} in your OS firewall, \
+         and check the router has no AP/guest client isolation."
     );
     println!(
         "[dev] watching {} ({} lua file(s)); edit a .lua file and save.",
@@ -1534,7 +1660,7 @@ fn cmd_dev(args: &[String]) -> i32 {
                 let c = clients.clone();
                 let f = files.clone();
                 let b = bundle_id.clone();
-                let e = entry.clone();
+                let e = entry.to_string();
                 thread::spawn(move || dev_client_thread(s, c, f, b, e));
             }
             Err(e) => eprintln!("[dev] accept error: {e}"),

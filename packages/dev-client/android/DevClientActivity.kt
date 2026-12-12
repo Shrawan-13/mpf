@@ -15,7 +15,11 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.io.PrintWriter
+import java.net.ConnectException
+import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import kotlin.concurrent.thread
 
 /**
@@ -113,7 +117,10 @@ class DevClientActivity : Activity() {
         connectButton.isEnabled = false
         thread(name = "mpf-dev-socket") {
             try {
-                val s = Socket(host, port)
+                val s = Socket()
+                // 5s timeout: an unreachable Wi-Fi host must fail fast with a
+                // useful message instead of hanging.
+                s.connect(InetSocketAddress(host, port), 5000)
                 socket = s
                 val w = PrintWriter(s.getOutputStream(), true)
                 writer = w
@@ -135,7 +142,19 @@ class DevClientActivity : Activity() {
                     if (line.isNotBlank()) handleMessage(line)
                 }
             } catch (e: Exception) {
-                runOnUiThread { log("socket closed: ${e.message}") }
+                val hint = when (e) {
+                    is UnknownHostException ->
+                        "unknown host '$host' — check the IP you typed"
+                    is ConnectException ->
+                        "connection refused at $host:$port — is the dev server running there? " +
+                            "USB/emulator: run `mpf dev` or `mpf server` on the PC (sets adb reverse), " +
+                            "then dial 127.0.0.1:$port"
+                    is SocketTimeoutException ->
+                        "timed out reaching $host:$port — phone and PC must be on the same Wi-Fi, " +
+                            "router AP/guest isolation off, and inbound TCP $port allowed in the PC firewall"
+                    else -> (e.message ?: e.toString())
+                }
+                runOnUiThread { log("connect failed: $hint") }
             } finally {
                 socket = null
                 writer = null
