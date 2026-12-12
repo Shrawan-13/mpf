@@ -161,7 +161,13 @@ class UiHost(context: Context) : FrameLayout(context) {
                 val w = MeasureSpec.getSize(widthSpec)
                 val calcW = if (w > 0) w / density
                     else resources.displayMetrics.widthPixels / density
+                Log.i(
+                    "MPF-Scroll",
+                    "wrap onMeasure wSpec=$w calcW=$calcW yogaChildren=${node.childCount} " +
+                        "childCount=$childCount",
+                )
                 node.calculateLayout(calcW, Float.NaN)
+                Log.i("MPF-Scroll", "wrap layoutHeight=${node.layoutHeight}")
                 val computedHPx = (node.layoutHeight * density).roundToInt().coerceAtLeast(0)
                 setMeasuredDimension(
                     resolveSize((calcW * density).roundToInt(), widthSpec),
@@ -855,8 +861,14 @@ class UiHost(context: Context) : FrameLayout(context) {
             val sv = views[sid] ?: continue
             val n = scrollInnerNodes[sid] ?: continue
             val iw = sv.width
+            Log.i(
+                "MPF-Scroll",
+                "apply sid=$sid svW=$iw svH=${sv.height} innerChildren=${inner.childCount} " +
+                    "yogaChildren=${n.childCount} innerMeasuredH=${inner.measuredHeight} innerH=${inner.height}",
+            )
             if (iw <= 0) continue
             n.calculateLayout(iw / d, Float.NaN)
+            Log.i("MPF-Scroll", "after calc layoutHeight=${n.layoutHeight}")
             applyFrames(inner, n)
             inner.requestLayout()
         }
