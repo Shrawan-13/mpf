@@ -25,7 +25,7 @@ android {
                 // the LuaJIT headers dir. See cpp/CMakeLists.txt.
                 val luajitLib = providers.gradleProperty("mpfLuajitLib").orNull ?: ""
                 val luajitSrc = providers.gradleProperty("mpfLuajitSrc").orNull ?: ""
-                cppFlags += listOf(
+                arguments += listOf(
                     "-DMPF_LUAJIT_LIB=$luajitLib",
                     "-DMPF_LUAJIT_SRC=$luajitSrc",
                 )
