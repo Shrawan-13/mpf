@@ -390,27 +390,26 @@ class UiHost(context: Context) : FrameLayout(context) {
         val view = views[id] ?: return
         val color = bgColors[id]
         val radius = borderRadii[id]
-        if (color == null) {
-            if (radius == null) view.setBackgroundColor(Color.TRANSPARENT)
+        val borderWidth = borderWidths[id]
+        if (color == null && radius == null && borderWidth == null) {
+            view.setBackgroundColor(Color.TRANSPARENT)
             return
         }
-        if (radius != null && radius > 0f) {
-            val d = resources.displayMetrics.density
-            val drawable = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = radius * d
-                setColor(color)
-                borderWidths[id]?.let { w ->
-                    setStroke(
-                        (w * d).roundToInt().coerceAtLeast(1),
-                        borderColors[id] ?: Color.TRANSPARENT,
-                    )
-                }
+        val d = resources.displayMetrics.density
+        val drawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = (radius ?: 0f) * d
+            // transparent fill when only a border was requested — a
+            // border without backgroundColor must still draw
+            setColor(color ?: Color.TRANSPARENT)
+            if (borderWidth != null) {
+                setStroke(
+                    (borderWidth * d).roundToInt().coerceAtLeast(1),
+                    borderColors[id] ?: Color.BLACK,
+                )
             }
-            view.background = drawable
-        } else {
-            view.setBackgroundColor(color)
         }
+        view.background = drawable
     }
 
     private fun setTextGuarded(id: Int, edit: EditText, value: String) {
