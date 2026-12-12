@@ -10,7 +10,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MeasureSpec
+import android.view.View.MeasureSpec
 import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
@@ -165,7 +165,7 @@ class UiHost(context: Context) : FrameLayout(context) {
             node.calculateLayout(w.toFloat(), if (wrapHeight) node.layoutHeight else h.toFloat())
             for (i in 0 until childCount) {
                 val child = getChildAt(i)
-                val cn: YogaNode? = nodes[child.id] ?: continue
+                val cn = nodes[child.id] ?: continue
                 val left = paddingLeft + cn.layoutX.roundToInt()
                 val top = paddingTop + cn.layoutY.roundToInt()
                 child.layout(
@@ -709,7 +709,7 @@ class UiHost(context: Context) : FrameLayout(context) {
         }
 
         val isModal = modalContainers.containsKey(childId)
-        val target: ViewGroup? = if (isModal) {
+        val target: ViewGroup = if (isModal) {
             overlayHost
         } else {
             androidParentOf(parentId)
@@ -717,7 +717,7 @@ class UiHost(context: Context) : FrameLayout(context) {
         val lp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
         )
-        if (target !== overlayHost && target !is ModalRootMarker) {
+        if (target !== overlayHost) {
             // inside Yoga groups/scroll/modal content we want wrap sizes
             if (target === contentHost) {
                 // root element fills the screen
@@ -797,6 +797,4 @@ class UiHost(context: Context) : FrameLayout(context) {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
 
-    // marker (never instantiated) to keep the appendChild branch obvious
-    private interface ModalRootMarker
 }
