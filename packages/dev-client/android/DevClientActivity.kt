@@ -167,8 +167,37 @@ class DevClientActivity : Activity() {
     }
 
     /** Base padding + system-bar insets (safe area), edge-to-edge ready. */
+    // Launcher mode gets breathing-room base padding; app mode gets
+    // insets only (exactly like the release host), so the app's own
+    // background fills the screen edge-to-edge instead of floating
+    // inside a white frame.
+    private var baseL = 0
+    private var baseT = 0
+    private var baseR = 0
+    private var baseB = 0
+
+    private fun setLauncherPadding() {
+        baseL = dp(20); baseT = dp(16); baseR = dp(20); baseB = dp(16)
+        refreshSafePadding()
+    }
+
+    private fun setAppPadding() {
+        baseL = 0; baseT = 0; baseR = 0; baseB = 0
+        refreshSafePadding()
+    }
+
+    private fun refreshSafePadding() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            rootView.requestApplyInsets()
+        } else {
+            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            val statusBar = if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
+            rootView.setPadding(baseL, baseT + statusBar, baseR, baseB)
+        }
+    }
+
     private fun applySafeArea(root: View) {
-        val baseL = dp(20); val baseT = dp(16); val baseR = dp(20); val baseB = dp(16)
+        setLauncherPadding()
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener { v, insets ->
                 val sys = insets.getInsets(WindowInsets.Type.systemBars())
@@ -176,10 +205,6 @@ class DevClientActivity : Activity() {
                 insets
             }
             root.requestApplyInsets()
-        } else {
-            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-            val statusBar = if (resId > 0) resources.getDimensionPixelSize(resId) else dp(24)
-            root.setPadding(baseL, baseT + statusBar, baseR, baseB)
         }
     }
 
@@ -429,14 +454,17 @@ class DevClientActivity : Activity() {
         resultContainer.visibility = View.GONE
         homeContainer.visibility = View.VISIBLE
         rootView.setBackgroundColor(Color.parseColor("#0F1216"))
+        setLauncherPadding()
         renderRecents()
     }
 
     private fun showResult() {
         homeContainer.visibility = View.GONE
         resultContainer.visibility = View.VISIBLE
-        // app mode mirrors the release build's window
+        // app mode mirrors the release build's window: insets-only
+        // padding, so the app background fills the screen edge-to-edge
         rootView.setBackgroundColor(Color.WHITE)
+        setAppPadding()
     }
 
     private fun rerunCurrentEntry() {
