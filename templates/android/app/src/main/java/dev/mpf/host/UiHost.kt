@@ -141,86 +141,48 @@ class UiHost(context: Context) : FrameLayout(context) {
 
     // ---------------- Yoga layout group ----------------
 
+    /**
+     * RN-style inert container (mirrors ReactViewGroup): onLayout is a
+     * no-op and requestLayout is a no-op — UiHost.applyLayout calculates
+     * the Yoga tree once at the root and calls layout() on every view,
+     * exactly like RN's UIManager. Android-driven relayout of these
+     * groups caused the old layout-jump bugs.
+     * wrapHeight groups (scroll/sheet contents) still measure themselves
+     * by calculating their subtree, like shadow-node measure funcs.
+     */
     inner class YogaViewGroup(
         val node: YogaNode,
         val wrapHeight: Boolean = false,
-        var isRoot: Boolean = false,
     ) : ViewGroup(context) {
         private val density: Float get() = resources.displayMetrics.density
 
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
-            if (!isRoot) {
-                // Parent (the root group) already calculated this subtree.
-                // Recalculating here with spec sizes caused layout jumps
-                // on every re-render.
-                measureChildren()
-                val wPx = (node.layoutWidth * density).roundToInt()
-                val hPx = (node.layoutHeight * density).roundToInt()
-                setMeasuredDimension(
-                    if (wPx > 0) resolveSize(wPx, widthSpec) else MeasureSpec.getSize(widthSpec),
-                    if (hPx > 0) resolveSize(hPx, heightSpec) else MeasureSpec.getSize(heightSpec),
-                )
-                return
-            }
-            val w = MeasureSpec.getSize(widthSpec)
-            val h = MeasureSpec.getSize(heightSpec)
-            val calcW = if (w > 0) w / density
-                else resources.displayMetrics.widthPixels / density
             if (wrapHeight) {
+                val w = MeasureSpec.getSize(widthSpec)
+                val calcW = if (w > 0) w / density
+                    else resources.displayMetrics.widthPixels / density
                 node.calculateLayout(calcW, Float.NaN)
                 val computedHPx = (node.layoutHeight * density).roundToInt().coerceAtLeast(0)
-                measureChildren()
                 setMeasuredDimension(
                     resolveSize((calcW * density).roundToInt(), widthSpec),
                     resolveSize(computedHPx, heightSpec),
                 )
             } else {
-                val calcH = if (h > 0) h / density else calcW
-                node.calculateLayout(calcW, calcH)
-                measureChildren()
                 setMeasuredDimension(
-                    resolveSize((calcW * density).roundToInt(), widthSpec),
-                    resolveSize((calcH * density).roundToInt(), heightSpec),
+                    MeasureSpec.getSize(widthSpec),
+                    MeasureSpec.getSize(heightSpec),
                 )
-            }
-        }
-
-        private fun measureChildren() {
-            for (i in 0 until childCount) {
-                val child = getChildAt(i)
-                val cn: YogaNode? = nodes[child.id]
-                if (cn != null) {
-                    val cw = (cn.layoutWidth * density).roundToInt().coerceAtLeast(0)
-                    val ch = (cn.layoutHeight * density).roundToInt().coerceAtLeast(0)
-                    child.measure(
-                        MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
-                        MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY),
-                    )
-                }
             }
         }
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-            val w = r - l
-            val h = b - t
-            if (w <= 0 || h <= 0) return
-            if (isRoot) {
-                node.calculateLayout(
-                    w / density,
-                    if (wrapHeight) node.layoutHeight else h / density,
-                )
-            }
-            for (i in 0 until childCount) {
-                val child = getChildAt(i)
-                val cn = nodes[child.id] ?: continue
-                val left = paddingLeft + (cn.layoutX * density).roundToInt()
-                val top = paddingTop + (cn.layoutY * density).roundToInt()
-                child.layout(
-                    left, top,
-                    left + (cn.layoutWidth * density).roundToInt(),
-                    top + (cn.layoutHeight * density).roundToInt(),
-                )
-            }
+            // No-op (RN ReactViewGroup pattern): UiHost.applyLayout set
+            // every child's frame directly after the root calculation.
+        }
+
+        override fun requestLayout() {
+            if (!wrapHeight) return // RN-style: only UiHost drives layout
+            super.requestLayout()
         }
     }
 
@@ -312,7 +274,7 @@ class UiHost(context: Context) : FrameLayout(context) {
             "ScrollView" -> {
                 val sv = ScrollView(context)
                 val innerNode = newNode()
-                val inner = YogaViewGroup(innerNode, wrapHeight = true, isRoot = true)
+                val inner = YogaViewGroup(innerNode, wrapHeight = true)
                 inner.id = -id // negative: not a Lua-addressable view
                 sv.addView(inner, FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -325,7 +287,7 @@ class UiHost(context: Context) : FrameLayout(context) {
                 val container = FrameLayout(context)
                 val wrapper = FrameLayout(context)
                 val contentNode = newNode()
-                val content = YogaViewGroup(contentNode, wrapHeight = (type == "Sheet"), isRoot = true)
+                val content = YogaViewGroup(contentNode, wrapHeight = (type == "Sheet"))
                 content.id = -id
                 if (type == "Sheet") {
                     wrapper.addView(content, FrameLayout.LayoutParams(
@@ -798,9 +760,6 @@ class UiHost(context: Context) : FrameLayout(context) {
                 lp.height = LayoutParams.WRAP_CONTENT
             }
         }
-        if (target === contentHost && childView is YogaViewGroup) {
-            (childView as YogaViewGroup).isRoot = true
-        }
         target.addView(childView, lp)
         parents[childId] = parentId
 
@@ -853,12 +812,95 @@ class UiHost(context: Context) : FrameLayout(context) {
         suppressText.remove(id)
     }
 
+    private var lastRootId: Int = -1
+    private val densityF: Float get() = resources.displayMetrics.density
+
+    /**
+     * RN-model layout pass: calculate the Yoga tree ONCE at the root and
+     * call layout() on every view with the resulting frames. Groups
+     * themselves never calculate (their onLayout/requestLayout are
+     * no-ops, like ReactViewGroup). Called from Lua after every render,
+     * and again from onSizeChanged once the host actually has a size
+     * (first render usually happens before first layout).
+     */
     fun applyLayout(rootId: Int) {
         clearFallback()
-        views[rootId]?.requestLayout()
-        scrollInner.values.forEach { it.requestLayout() }
-        modalContent.values.forEach { if (it.isShown || it.parent != null) it.requestLayout() }
-        requestLayout()
+        lastRootId = rootId
+        applyLayoutInternal()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) applyLayoutInternal()
+    }
+
+    private fun applyLayoutInternal() {
+        val rootId = lastRootId
+        if (rootId < 0) return
+        val rootView = views[rootId] ?: return
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        val d = densityF
+        val rootNode = nodes[rootId]
+        if (rootNode != null) {
+            rootNode.calculateLayout(w / d, h / d)
+            if (rootView is YogaViewGroup) {
+                applyFrames(rootView, rootNode)
+            } else {
+                rootView.layout(0, 0, w, h)
+            }
+        }
+        // scroll contents (separate Yoga trees, height wraps content)
+        for ((sid, inner) in scrollInner) {
+            val sv = views[sid] ?: continue
+            val n = scrollInnerNodes[sid] ?: continue
+            val iw = sv.width
+            if (iw <= 0) continue
+            n.calculateLayout(iw / d, Float.NaN)
+            applyFrames(inner, n)
+            inner.requestLayout()
+        }
+        // modal/sheet contents
+        for ((mid, content) in modalContent) {
+            val cont = modalContainers[mid] ?: continue
+            if (cont.visibility != View.VISIBLE) continue
+            val mn = modalNodes[mid] ?: continue
+            val cw = cont.width
+            val ch = cont.height
+            if (cw <= 0 || ch <= 0) continue
+            if (content.wrapHeight) {
+                mn.calculateLayout(cw / d, Float.NaN)
+            } else {
+                mn.calculateLayout(cw / d, ch / d)
+            }
+            applyFrames(content, mn)
+        }
+    }
+
+    private fun applyFrames(group: ViewGroup, node: YogaNode) {
+        val d = densityF
+        for (i in 0 until node.childCount) {
+            val childNode = node.getChildAt(i)
+            val child = group.getChildAt(i) ?: continue
+            val l = (childNode.layoutX * d).roundToInt()
+            val t = (childNode.layoutY * d).roundToInt()
+            child.layout(
+                l, t,
+                l + (childNode.layoutWidth * d).roundToInt(),
+                t + (childNode.layoutHeight * d).roundToInt(),
+            )
+            if (child is YogaViewGroup) {
+                applyFrames(child, childNode)
+            }
+            val inner = scrollInner[child.id]
+            val innerNode = scrollInnerNodes[child.id]
+            if (inner != null && innerNode != null) {
+                innerNode.calculateLayout(childNode.layoutWidth, Float.NaN)
+                applyFrames(inner, innerNode)
+                inner.requestLayout()
+            }
+        }
     }
 
     fun requestFrame() {
