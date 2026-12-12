@@ -53,7 +53,6 @@ android {
 }
 
 dependencies {
-    // Intentionally zero dependencies in Step 1: the host is a plain
-    // Activity + TextView so the template stays tiny and buildable anywhere.
-    // UI rendering arrives with the MPF UI layer (Yoga + native views).
+    // Yoga layout engine (flexbox) used by the UiHost view group.
+    implementation("com.facebook.yoga:yoga:3.2.1")
 }

@@ -42,6 +42,10 @@ static LUAJIT: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/third_party/luajit");
 /// builds of projects that declare it under [dev-dependencies].
 static DEV_CLIENT_PKG: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/packages/dev-client");
 
+/// Lua-side framework runtime (mpf.ui ...), bundled into every app and
+/// served by the dev server under the mpf/ prefix.
+static RUNTIME_LUA: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/runtime/lua");
+
 /// Step 1 target: single ABI / API level (matches template minSdk 26).
 const ABI: &str = "arm64-v8a";
 const API_LEVEL: u32 = 26;
@@ -753,6 +757,8 @@ fn stage_android(root: &Path) -> Result<PathBuf, String> {
     }
     let mut lua_count = 0usize;
     walk(root, root, &assets, &mut lua_count)?;
+    // framework runtime lua (mpf/*) ships inside every app
+    extract_embedded(&RUNTIME_LUA, &assets).map_err(|e| format!("extract runtime lua: {e}"))?;
     println!("staged Android host -> {}", build_dir.display());
     println!(
         "bundled {lua_count} .lua file(s) into assets/ (app {} / {})",
@@ -1229,6 +1235,30 @@ mod tests {
 
 const DEV_DEFAULT_PORT: u16 = 8765;
 
+/// Embedded runtime lua files keyed by bundle path ("mpf/ui.lua", ...).
+fn embedded_runtime_files() -> BTreeMap<String, String> {
+    fn walk(dir: &Dir, prefix: &str, out: &mut BTreeMap<String, String>) {
+        for entry in dir.entries() {
+            let Some(name) = entry.path().file_name() else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{prefix}/{}", name.to_string_lossy())
+            };
+            if let Some(f) = entry.as_file() {
+                out.insert(rel, String::from_utf8_lossy(f.contents()).into_owned());
+            } else if let Some(d) = entry.as_dir() {
+                walk(d, &rel, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&RUNTIME_LUA, "", &mut out);
+    out
+}
+
 fn collect_lua_files(root: &Path) -> BTreeMap<String, String> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         let Ok(rd) = fs::read_dir(dir) else { return };
@@ -1251,7 +1281,8 @@ fn collect_lua_files(root: &Path) -> BTreeMap<String, String> {
             }
         }
     }
-    let mut out = BTreeMap::new();
+    // runtime files first (mpf/*), user files overlay/extend them
+    let mut out = embedded_runtime_files();
     walk(root, root, &mut out);
     out
 }

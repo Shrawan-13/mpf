@@ -1,0 +1,802 @@
+package dev.mpf.host
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MeasureSpec
+import android.view.Choreographer
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.ScrollView
+import android.widget.TextView
+import com.facebook.yoga.YogaAlign
+import com.facebook.yoga.YogaDisplay
+import com.facebook.yoga.YogaEdge
+import com.facebook.yoga.YogaFlexDirection
+import com.facebook.yoga.YogaGutter
+import com.facebook.yoga.YogaJustify
+import com.facebook.yoga.YogaMeasureFunction
+import com.facebook.yoga.YogaMeasureMode
+import com.facebook.yoga.YogaMeasureOutput
+import com.facebook.yoga.YogaNode
+import com.facebook.yoga.YogaNodeFactory
+import com.facebook.yoga.YogaPositionType
+import kotlin.math.roundToInt
+
+/**
+ * Native view host for mpf.ui (Step 2).
+ *
+ * Called from Lua (via the C bridge in mpf_runtime.c) on the UI thread:
+ * createView / setProp* / setHandler / appendChild / removeChild /
+ * destroyView / applyLayout / requestFrame. Events flow back through
+ * NativeBridge.nativeEvent. Layout is Yoga (flexbox); leaf views
+ * (Text/Button/TextInput/Image) provide a Yoga measure function that
+ * measures the real Android view.
+ *
+ * Host types: View, Text, Button, TextInput, ScrollView, Image,
+ * Modal, Sheet. Parent id 0 = the full-screen content container.
+ * Modal/Sheet children attach to an overlay container (not Yoga flow).
+ */
+class UiHost(context: Context) : FrameLayout(context) {
+
+    private sealed class Prop {
+        data class Str(val v: String) : Prop()
+        data class Num(val v: Double) : Prop()
+        data class Bool(val v: Boolean) : Prop()
+    }
+
+    private val contentHost = FrameLayout(context)
+    private val overlayHost = FrameLayout(context)
+
+    private var nextId = 1
+    private val views = HashMap<Int, View>()
+    private val nodes = HashMap<Int, YogaNode>()
+    private val parents = HashMap<Int, Int>()
+    private val handlerKeys = HashSet<String>()
+    private val suppressText = HashSet<Int>()
+    private val textWatchers = HashMap<Int, TextWatcher>()
+
+    // modal/sheet state
+    private val modalContainers = HashMap<Int, FrameLayout>()
+    private val modalContent = HashMap<Int, YogaViewGroup>()
+    private val modalNodes = HashMap<Int, YogaNode>()
+    private val modalAnim = HashMap<Int, String>()
+
+    // scroll state
+    private val scrollInner = HashMap<Int, YogaViewGroup>()
+    private val scrollInnerNodes = HashMap<Int, YogaNode>()
+
+    // visual state for (re)drawing backgrounds
+    private val bgColors = HashMap<Int, Int>()
+    private val borderRadii = HashMap<Int, Float>()
+    private val borderWidths = HashMap<Int, Float>()
+    private val borderColors = HashMap<Int, Int>()
+
+    private var framePending = false
+    private var fallbackView: TextView? = null
+
+    init {
+        addView(contentHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(overlayHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        overlayHost.isClickable = false
+        overlayHost.isFocusable = false
+    }
+
+    fun hasContent(): Boolean = contentHost.childCount > 0
+
+    fun showFallbackText(text: String) {
+        if (hasContent()) return
+        val tv = fallbackView ?: TextView(context).also { fallbackView = it }
+        tv.text = text
+        tv.textSize = 20f
+        tv.setTextColor(Color.parseColor("#111314"))
+        val d = resources.displayMetrics.density
+        tv.setPadding((24 * d).toInt(), (24 * d).toInt(), (24 * d).toInt(), (24 * d).toInt())
+        if (tv.parent == null) {
+            contentHost.addView(tv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+    }
+
+    fun clearFallback() {
+        fallbackView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        fallbackView = null
+    }
+
+    // ---------------- Yoga layout group ----------------
+
+    inner class YogaViewGroup(
+        val node: YogaNode,
+        val wrapHeight: Boolean = false,
+    ) : ViewGroup(context) {
+        override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+            val w = MeasureSpec.getSize(widthSpec)
+            val h = MeasureSpec.getSize(heightSpec)
+            val calcW = if (w > 0) w.toFloat()
+                else resources.displayMetrics.widthPixels.toFloat()
+            if (wrapHeight) {
+                node.calculateLayout(calcW, Float.NaN)
+                val computedH = node.layoutHeight.roundToInt().coerceAtLeast(0)
+                measureChildren()
+                setMeasuredDimension(
+                    MeasureSpec.getSize(MeasureSpec.makeMeasureSpec(calcW.roundToInt(), MeasureSpec.EXACTLY)),
+                    resolveSize(computedH, heightSpec),
+                )
+            } else {
+                val calcH = if (h > 0) h.toFloat() else calcW
+                node.calculateLayout(calcW, calcH)
+                measureChildren()
+                setMeasuredDimension(
+                    resolveSize(calcW.roundToInt(), widthSpec),
+                    resolveSize(calcH.roundToInt(), heightSpec),
+                )
+            }
+        }
+
+        private fun measureChildren() {
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                val cn: YogaNode? = nodes[child.id]
+                if (cn != null) {
+                    val cw = cn.layoutWidth.roundToInt().coerceAtLeast(0)
+                    val ch = cn.layoutHeight.roundToInt().coerceAtLeast(0)
+                    child.measure(
+                        MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY),
+                    )
+                }
+            }
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val w = r - l
+            val h = b - t
+            if (w <= 0 || h <= 0) return
+            node.calculateLayout(w.toFloat(), if (wrapHeight) node.layoutHeight else h.toFloat())
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                val cn: YogaNode? = nodes[child.id] ?: continue
+                val left = paddingLeft + cn.layoutX.roundToInt()
+                val top = paddingTop + cn.layoutY.roundToInt()
+                child.layout(
+                    left, top,
+                    left + cn.layoutWidth.roundToInt(),
+                    top + cn.layoutHeight.roundToInt(),
+                )
+            }
+        }
+    }
+
+    // ---------------- creation ----------------
+
+    private fun newNode(): YogaNode = YogaNodeFactory.create()
+
+    private fun leafMeasure(view: View): YogaMeasureFunction {
+        return object : YogaMeasureFunction {
+            override fun measure(
+                node: YogaNode, width: Float, widthMode: YogaMeasureMode,
+                height: Float, heightMode: YogaMeasureMode,
+            ): Long {
+                val wSpec = when (widthMode) {
+                    YogaMeasureMode.EXACTLY ->
+                        MeasureSpec.makeMeasureSpec(width.roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY)
+                    YogaMeasureMode.AT_MOST ->
+                        MeasureSpec.makeMeasureSpec(width.roundToInt().coerceAtLeast(0), MeasureSpec.AT_MOST)
+                    else -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                }
+                val hSpec = when (heightMode) {
+                    YogaMeasureMode.EXACTLY ->
+                        MeasureSpec.makeMeasureSpec(height.roundToInt().coerceAtLeast(0), MeasureSpec.EXACTLY)
+                    YogaMeasureMode.AT_MOST ->
+                        MeasureSpec.makeMeasureSpec(height.roundToInt().coerceAtLeast(0), MeasureSpec.AT_MOST)
+                    else -> MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                }
+                view.measure(wSpec, hSpec)
+                return YogaMeasureOutput.make(
+                    view.measuredWidth.toFloat(), view.measuredHeight.toFloat(),
+                )
+            }
+        }
+    }
+
+    fun createView(type: String): Int {
+        val id = nextId++
+        val node = newNode()
+        val view: View
+        when (type) {
+            "Text" -> {
+                val tv = TextView(context)
+                tv.setTextColor(Color.BLACK)
+                node.setMeasureFunction(leafMeasure(tv))
+                view = tv
+            }
+            "Button" -> {
+                val b = Button(context)
+                node.setMeasureFunction(leafMeasure(b))
+                view = b
+            }
+            "TextInput" -> {
+                val e = EditText(context)
+                e.isSingleLine = false
+                node.setMeasureFunction(leafMeasure(e))
+                view = e
+            }
+            "Image" -> {
+                val im = ImageView(context)
+                im.scaleType = ImageView.ScaleType.CENTER_CROP
+                node.setMeasureFunction(leafMeasure(im))
+                view = im
+            }
+            "ScrollView" -> {
+                val sv = ScrollView(context)
+                val innerNode = newNode()
+                val inner = YogaViewGroup(innerNode, wrapHeight = true)
+                inner.id = -id // negative: not a Lua-addressable view
+                sv.addView(inner, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                ))
+                scrollInner[id] = inner
+                scrollInnerNodes[id] = innerNode
+                view = sv
+            }
+            "Modal", "Sheet" -> {
+                val container = FrameLayout(context)
+                val wrapper = FrameLayout(context)
+                val contentNode = newNode()
+                val content = YogaViewGroup(contentNode, wrapHeight = (type == "Sheet"))
+                content.id = -id
+                if (type == "Sheet") {
+                    wrapper.addView(content, FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM,
+                    ))
+                } else {
+                    wrapper.addView(content, FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+                    ))
+                }
+                container.addView(wrapper, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+                ))
+                container.visibility = View.GONE
+                modalContainers[id] = container
+                modalContent[id] = content
+                modalNodes[id] = contentNode
+                modalAnim[id] = if (type == "Sheet") "slide" else "fade"
+                view = container
+                // modal node is NOT part of the Yoga flow; node kept for API symmetry
+            }
+            else -> {
+                view = YogaViewGroup(node)
+            }
+        }
+        view.id = id
+        views[id] = view
+        if (!modalContainers.containsKey(id)) {
+            nodes[id] = node
+        }
+        return id
+    }
+
+    // ---------------- props ----------------
+
+    fun setPropString(id: Int, key: String, value: String) = applyProp(id, key, Prop.Str(value))
+    fun setPropNumber(id: Int, key: String, value: Double) = applyProp(id, key, Prop.Num(value))
+    fun setPropBool(id: Int, key: String, value: Boolean) = applyProp(id, key, Prop.Bool(value))
+
+    fun removeProp(id: Int, key: String) {
+        val view = views[id] ?: return
+        val node = nodes[id]
+        when (key) {
+            "text" -> if (view is TextView) view.text = ""
+            "title" -> if (view is Button) view.text = ""
+            "value" -> if (view is EditText) setTextGuarded(id, view, "")
+            "placeholder" -> if (view is EditText) view.hint = null
+            "opacity" -> view.alpha = 1f
+            "backgroundColor" -> {
+                bgColors.remove(id); refreshBackground(id)
+            }
+            "borderRadius" -> {
+                borderRadii.remove(id); refreshBackground(id)
+            }
+            "visible" -> if (modalContainers.containsKey(id)) setModalVisible(id, false)
+            "width" -> node?.setWidthAuto()
+            "height" -> node?.setHeightAuto()
+            "minWidth" -> node?.setMinWidth(0f)
+            "minHeight" -> node?.setMinHeight(0f)
+            "maxWidth" -> node?.setMaxWidth(Float.NaN)
+            "maxHeight" -> node?.setMaxHeight(Float.NaN)
+            "flexGrow" -> node?.setFlexGrow(0f)
+            "flexShrink" -> node?.setFlexShrink(0f)
+            "flexBasis" -> node?.setFlexBasisAuto()
+            "display" -> node?.setDisplay(YogaDisplay.FLEX)
+            else -> {
+                // margin*/padding* reset to 0
+                val m = edgeOf(key, "margin")
+                val p = edgeOf(key, "padding")
+                when {
+                    m != null -> node?.setMargin(m, 0f)
+                    p != null -> node?.setPadding(p, 0f)
+                    key == "marginHorizontal" -> { node?.setMargin(YogaEdge.LEFT, 0f); node?.setMargin(YogaEdge.RIGHT, 0f) }
+                    key == "marginVertical" -> { node?.setMargin(YogaEdge.TOP, 0f); node?.setMargin(YogaEdge.BOTTOM, 0f) }
+                    key == "paddingHorizontal" -> { node?.setPadding(YogaEdge.LEFT, 0f); node?.setPadding(YogaEdge.RIGHT, 0f) }
+                    key == "paddingVertical" -> { node?.setPadding(YogaEdge.TOP, 0f); node?.setPadding(YogaEdge.BOTTOM, 0f) }
+                }
+                view.requestLayout()
+            }
+        }
+    }
+
+    private fun edgeOf(key: String, prefix: String): YogaEdge? = when (key) {
+        prefix -> YogaEdge.ALL
+        "${prefix}Top" -> YogaEdge.TOP
+        "${prefix}Bottom" -> YogaEdge.BOTTOM
+        "${prefix}Left", "${prefix}Start" -> YogaEdge.LEFT
+        "${prefix}Right", "${prefix}End" -> YogaEdge.RIGHT
+        else -> null
+    }
+
+    private fun parseColor(s: String): Int = try {
+        Color.parseColor(s)
+    } catch (_: Exception) {
+        Color.TRANSPARENT
+    }
+
+    private fun refreshBackground(id: Int) {
+        val view = views[id] ?: return
+        val color = bgColors[id]
+        val radius = borderRadii[id]
+        if (color == null) {
+            if (radius == null) view.setBackgroundColor(Color.TRANSPARENT)
+            return
+        }
+        if (radius != null && radius > 0f) {
+            val d = resources.displayMetrics.density
+            val drawable = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = radius * d
+                setColor(color)
+                borderWidths[id]?.let { w ->
+                    setStroke(
+                        (w * d).roundToInt().coerceAtLeast(1),
+                        borderColors[id] ?: Color.TRANSPARENT,
+                    )
+                }
+            }
+            view.background = drawable
+        } else {
+            view.setBackgroundColor(color)
+        }
+    }
+
+    private fun setTextGuarded(id: Int, edit: EditText, value: String) {
+        if (edit.text.toString() == value) return
+        suppressText.add(id)
+        try {
+            edit.setText(value)
+            edit.setSelection(value.length)
+        } finally {
+            suppressText.remove(id)
+        }
+    }
+
+    private fun applySizeProp(node: YogaNode, key: String, prop: Prop) {
+        val pct: Float? = (prop as? Prop.Str)?.v?.trim()?.takeIf { it.endsWith("%") }
+            ?.dropLast(1)?.toFloatOrNull()
+        val num: Float? = (prop as? Prop.Num)?.v?.toFloat()
+        fun setF(
+            plain: (Float) -> Unit, percent: (Float) -> Unit, auto: () -> Unit,
+        ) {
+            when {
+                pct != null -> percent(pct)
+                num != null -> plain(num)
+                prop is Prop.Str && prop.v == "auto" -> auto()
+            }
+        }
+        when (key) {
+            "width" -> setF(node::setWidth, node::setWidthPercent, node::setWidthAuto)
+            "height" -> setF(node::setHeight, node::setHeightPercent, node::setHeightAuto)
+            "minWidth" -> setF(node::setMinWidth, node::setMinWidthPercent) { node.setMinWidth(0f) }
+            "minHeight" -> setF(node::setMinHeight, node::setMinHeightPercent) { node.setMinHeight(0f) }
+            "maxWidth" -> setF(node::setMaxWidth, node::setMaxWidthPercent) { node.setMaxWidth(Float.NaN) }
+            "maxHeight" -> setF(node::setMaxHeight, node::setMaxHeightPercent) { node.setMaxHeight(Float.NaN) }
+            "flexBasis" -> setF(node::setFlexBasis, node::setFlexBasisPercent, node::setFlexBasisAuto)
+        }
+    }
+
+    private fun applyProp(id: Int, key: String, prop: Prop) {
+        val view = views[id] ?: return
+        val node = nodes[id]
+        val numVal = (prop as? Prop.Num)?.v?.toFloat()
+        val strVal = (prop as? Prop.Str)?.v
+
+        // ---- Yoga size props ----
+        if (key in setOf("width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight", "flexBasis")) {
+            node?.let { applySizeProp(it, key, prop) }
+            view.requestLayout()
+            return
+        }
+        // ---- Yoga margin/padding (number or %) ----
+        val marginEdge = edgeOf(key, "margin")
+        val paddingEdge = edgeOf(key, "padding")
+        if (node != null && (marginEdge != null || paddingEdge != null)) {
+            val pct = strVal?.trim()?.takeIf { it.endsWith("%") }?.dropLast(1)?.toFloatOrNull()
+            if (marginEdge != null) {
+                when {
+                    pct != null -> node.setMarginPercent(marginEdge, pct)
+                    numVal != null -> node.setMargin(marginEdge, numVal)
+                }
+            } else if (paddingEdge != null) {
+                when {
+                    pct != null -> node.setPaddingPercent(paddingEdge, pct)
+                    numVal != null -> node.setPadding(paddingEdge, numVal)
+                }
+            }
+            view.requestLayout()
+            return
+        }
+        when (key) {
+            "marginHorizontal" -> {
+                node?.let {
+                    if (numVal != null) { it.setMargin(YogaEdge.LEFT, numVal); it.setMargin(YogaEdge.RIGHT, numVal) }
+                }
+                view.requestLayout(); return
+            }
+            "marginVertical" -> {
+                node?.let {
+                    if (numVal != null) { it.setMargin(YogaEdge.TOP, numVal); it.setMargin(YogaEdge.BOTTOM, numVal) }
+                }
+                view.requestLayout(); return
+            }
+            "paddingHorizontal" -> {
+                node?.let {
+                    if (numVal != null) { it.setPadding(YogaEdge.LEFT, numVal); it.setPadding(YogaEdge.RIGHT, numVal) }
+                }
+                view.requestLayout(); return
+            }
+            "paddingVertical" -> {
+                node?.let {
+                    if (numVal != null) { it.setPadding(YogaEdge.TOP, numVal); it.setPadding(YogaEdge.BOTTOM, numVal) }
+                }
+                view.requestLayout(); return
+            }
+        }
+
+        // ---- other Yoga props ----
+        if (node != null) {
+            when (key) {
+                "flexDirection" -> strVal?.let {
+                    runCatching { node.setFlexDirection(YogaFlexDirection.valueOf(it.uppercase())) }
+                }
+                "justifyContent" -> strVal?.let {
+                    runCatching { node.setJustifyContent(YogaJustify.valueOf(it.uppercase())) }
+                }
+                "alignItems" -> strVal?.let {
+                    runCatching { node.setAlignItems(YogaAlign.valueOf(it.uppercase())) }
+                }
+                "alignSelf" -> strVal?.let {
+                    runCatching { node.setAlignSelf(YogaAlign.valueOf(it.uppercase())) }
+                }
+                "alignContent" -> strVal?.let {
+                    runCatching { node.setAlignContent(YogaAlign.valueOf(it.uppercase())) }
+                }
+                "position" -> strVal?.let {
+                    runCatching { node.setPositionType(YogaPositionType.valueOf(it.uppercase())) }
+                }
+                "display" -> node.setDisplay(
+                    if (strVal == "none") YogaDisplay.NONE else YogaDisplay.FLEX,
+                )
+                "flex" -> numVal?.let { node.setFlexGrow(it) }
+                "flexGrow" -> numVal?.let { node.setFlexGrow(it) }
+                "flexShrink" -> numVal?.let { node.setFlexShrink(it) }
+                "gap" -> numVal?.let { node.setGap(YogaGutter.ALL, it) }
+                "rowGap" -> numVal?.let { node.setGap(YogaGutter.ROW, it) }
+                "columnGap" -> numVal?.let { node.setGap(YogaGutter.COLUMN, it) }
+                "top" -> numVal?.let { node.setPosition(YogaEdge.TOP, it) }
+                "bottom" -> numVal?.let { node.setPosition(YogaEdge.BOTTOM, it) }
+                "left" -> numVal?.let { node.setPosition(YogaEdge.LEFT, it) }
+                "right" -> numVal?.let { node.setPosition(YogaEdge.RIGHT, it) }
+            }
+        }
+
+        // ---- visual / view props ----
+        when (key) {
+            "backgroundColor" -> {
+                if (strVal != null) {
+                    bgColors[id] = parseColor(strVal)
+                    refreshBackground(id)
+                }
+            }
+            "borderRadius" -> {
+                numVal?.let { borderRadii[id] = it; refreshBackground(id) }
+            }
+            "borderWidth" -> {
+                numVal?.let { borderWidths[id] = it; refreshBackground(id) }
+            }
+            "borderColor" -> {
+                if (strVal != null) { borderColors[id] = parseColor(strVal); refreshBackground(id) }
+            }
+            "opacity" -> numVal?.let { view.alpha = it.coerceIn(0f, 1f) }
+            "color" -> {
+                if (strVal != null && view is TextView) view.setTextColor(parseColor(strVal))
+            }
+            "fontSize" -> {
+                if (numVal != null && view is TextView) view.textSize = numVal
+            }
+            "fontWeight" -> {
+                if (view is TextView) {
+                    val style = if (strVal == "bold" || strVal == "600" || strVal == "700") {
+                        Typeface.BOLD
+                    } else {
+                        Typeface.NORMAL
+                    }
+                    view.setTypeface(view.typeface, style)
+                }
+            }
+            "textAlign" -> {
+                if (view is TextView) {
+                    view.gravity = when (strVal) {
+                        "center" -> Gravity.CENTER_HORIZONTAL
+                        "right" -> Gravity.END
+                        else -> Gravity.START
+                    }
+                }
+            }
+            "text" -> if (view is TextView && strVal != null) view.text = strVal
+            "title" -> if (view is Button && strVal != null) view.text = strVal
+            "value" -> if (view is EditText && strVal != null) setTextGuarded(id, view, strVal)
+            "placeholder" -> if (view is EditText && strVal != null) view.hint = strVal
+            "editable" -> if (view is EditText && prop is Prop.Bool) {
+                view.isEnabled = prop.v
+                view.isFocusable = prop.v
+            }
+            "numberOfLines" -> if (view is TextView && numVal != null) {
+                view.maxLines = numVal.toInt().coerceAtLeast(1)
+            }
+            "source" -> if (view is ImageView && strVal != null) loadImage(view, strVal)
+            "resizeMode" -> if (view is ImageView && strVal != null) {
+                view.scaleType = when (strVal) {
+                    "contain" -> ImageView.ScaleType.FIT_CENTER
+                    "stretch" -> ImageView.ScaleType.FIT_XY
+                    "center" -> ImageView.ScaleType.CENTER
+                    else -> ImageView.ScaleType.CENTER_CROP
+                }
+            }
+            "visible" -> {
+                if (modalContainers.containsKey(id) && prop is Prop.Bool) {
+                    setModalVisible(id, prop.v)
+                } else if (prop is Prop.Bool) {
+                    view.visibility = if (prop.v) View.VISIBLE else View.GONE
+                }
+            }
+            "animationType" -> if (strVal != null) modalAnim[id] = strVal
+        }
+        view.requestLayout()
+    }
+
+    private fun loadImage(view: ImageView, source: String) {
+        if (source.startsWith("http://") || source.startsWith("https://")) {
+            Thread {
+                try {
+                    val bmp = BitmapFactory.decodeStream(java.net.URL(source).openStream())
+                    post { view.setImageBitmap(bmp) }
+                } catch (_: Exception) {
+                }
+            }.start()
+        } else {
+            try {
+                if (source.startsWith("content://") || source.startsWith("file://")) {
+                    val uri = Uri.parse(source)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        view.setImageBitmap(BitmapFactory.decodeStream(input))
+                    }
+                } else {
+                    val bmp = BitmapFactory.decodeFile(source)
+                    if (bmp != null) view.setImageBitmap(bmp)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ---------------- modal/sheet ----------------
+
+    private fun setModalVisible(id: Int, visible: Boolean) {
+        val container = modalContainers[id] ?: return
+        if (!visible) {
+            container.visibility = View.GONE
+            return
+        }
+        container.visibility = View.VISIBLE
+        when (modalAnim[id] ?: "fade") {
+            "fade" -> {
+                container.alpha = 0f
+                container.animate().alpha(1f).setDuration(220).start()
+            }
+            "none" -> container.alpha = 1f
+            else -> { // slide
+                container.post {
+                    val h = container.height.takeIf { it > 0 } ?: dp(600)
+                    container.translationY = h.toFloat()
+                    container.animate().translationY(0f).setDuration(260).start()
+                }
+            }
+        }
+        modalContent[id]?.requestLayout()
+    }
+
+    // ---------------- events ----------------
+
+    fun setHandler(id: Int, event: String) {
+        val dedupKey = "$id:$event"
+        if (!handlerKeys.add(dedupKey)) return
+        val view = views[id] ?: return
+        when (event) {
+            "press" -> view.setOnClickListener {
+                NativeBridge.nativeEvent(id, "press", "")
+            }
+            "changeText" -> {
+                if (view is EditText) {
+                    val watcher = object : TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                        override fun afterTextChanged(s: Editable?) {
+                            if (!suppressText.contains(id)) {
+                                NativeBridge.nativeEvent(id, "changeText", s?.toString() ?: "")
+                            }
+                        }
+                    }
+                    view.addTextChangedListener(watcher)
+                    textWatchers[id] = watcher
+                }
+            }
+            "focus", "blur" -> view.setOnFocusChangeListener { _, hasFocus ->
+                NativeBridge.nativeEvent(id, if (hasFocus) "focus" else "blur", "")
+            }
+            "submit" -> {
+                if (view is EditText) {
+                    view.setOnEditorActionListener { v, actionId, _ ->
+                        if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                            actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
+                            actionId == android.view.inputmethod.EditorInfo.IME_ACTION_UNSPECIFIED
+                        ) {
+                            NativeBridge.nativeEvent(id, "submit", v.text.toString())
+                            true
+                        } else false
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------- tree ops ----------------
+
+    private fun yogaParentOf(parentId: Int): YogaNode? = when {
+        parentId == 0 -> null
+        scrollInnerNodes.containsKey(parentId) -> scrollInnerNodes[parentId]
+        modalNodes.containsKey(parentId) -> modalNodes[parentId]
+        else -> nodes[parentId]
+    }
+
+    private fun androidParentOf(parentId: Int): ViewGroup? = when {
+        parentId == 0 -> contentHost
+        scrollInner.containsKey(parentId) -> scrollInner[parentId]
+        modalContent.containsKey(parentId) -> modalContent[parentId]
+        else -> views[parentId] as? ViewGroup
+    }
+
+    fun appendChild(parentId: Int, childId: Int) {
+        val childView = views[childId] ?: return
+        // detach from previous parent first (reparent / reorder)
+        (childView.parent as? ViewGroup)?.removeView(childView)
+        parents[childId]?.let { oldParent ->
+            val oldNode = yogaParentOf(oldParent)
+            val childNode = nodes[childId]
+            if (oldNode != null && childNode != null) {
+                val idx = oldNode.indexOf(childNode)
+                if (idx >= 0) oldNode.removeChildAt(idx)
+            }
+        }
+
+        val isModal = modalContainers.containsKey(childId)
+        val target: ViewGroup? = if (isModal) {
+            overlayHost
+        } else {
+            androidParentOf(parentId)
+        } ?: return
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+        if (target !== overlayHost && target !is ModalRootMarker) {
+            // inside Yoga groups/scroll/modal content we want wrap sizes
+            if (target === contentHost) {
+                // root element fills the screen
+            } else {
+                lp.width = LayoutParams.WRAP_CONTENT
+                lp.height = LayoutParams.WRAP_CONTENT
+            }
+        }
+        target.addView(childView, lp)
+        parents[childId] = parentId
+
+        if (!isModal) {
+            val parentNode = yogaParentOf(parentId)
+            val childNode = nodes[childId]
+            if (parentNode != null && childNode != null) {
+                parentNode.addChildAt(childNode, parentNode.childCount)
+            }
+        }
+        target.requestLayout()
+    }
+
+    fun removeChild(parentId: Int, childId: Int) {
+        val childView = views[childId] ?: return
+        (childView.parent as? ViewGroup)?.removeView(childView)
+        val parentNode = yogaParentOf(parentId)
+        val childNode = nodes[childId]
+        if (parentNode != null && childNode != null) {
+            val idx = parentNode.indexOf(childNode)
+            if (idx >= 0) parentNode.removeChildAt(idx)
+        }
+        if (parents[childId] == parentId) parents.remove(childId)
+    }
+
+    fun destroyView(id: Int) {
+        val view = views.remove(id) ?: modalContainers.remove(id) ?: return
+        (view.parent as? ViewGroup)?.removeView(view)
+        val parentId = parents.remove(id)
+        if (parentId != null) {
+            val parentNode = yogaParentOf(parentId)
+            val childNode = nodes[id]
+            if (parentNode != null && childNode != null) {
+                val idx = parentNode.indexOf(childNode)
+                if (idx >= 0) parentNode.removeChildAt(idx)
+            }
+        }
+        nodes.remove(id)
+        modalContainers.remove(id)
+        modalContent.remove(id)
+        modalNodes.remove(id)
+        modalAnim.remove(id)
+        scrollInner.remove(id)
+        scrollInnerNodes.remove(id)
+        textWatchers.remove(id)?.let { w ->
+            (view as? EditText)?.removeTextChangedListener(w)
+        }
+        handlerKeys.removeAll { it.startsWith("$id:") }
+        bgColors.remove(id); borderRadii.remove(id); borderWidths.remove(id); borderColors.remove(id)
+        suppressText.remove(id)
+    }
+
+    fun applyLayout(rootId: Int) {
+        clearFallback()
+        views[rootId]?.requestLayout()
+        scrollInner.values.forEach { it.requestLayout() }
+        modalContent.values.forEach { if (it.isShown || it.parent != null) it.requestLayout() }
+        requestLayout()
+    }
+
+    fun requestFrame() {
+        if (framePending) return
+        framePending = true
+        Choreographer.getInstance().postFrameCallback { frameTimeNanos ->
+            framePending = false
+            NativeBridge.nativeFrame(frameTimeNanos / 1_000_000.0)
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    // marker (never instantiated) to keep the appendChild branch obvious
+    private interface ModalRootMarker
+}

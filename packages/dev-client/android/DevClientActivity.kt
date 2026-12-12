@@ -26,6 +26,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import dev.mpf.host.NativeBridge
+import dev.mpf.host.UiHost
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -81,6 +82,7 @@ class DevClientActivity : Activity() {
 
     // app mode
     private lateinit var resultContainer: FrameLayout
+    private lateinit var uiHost: UiHost
     private lateinit var resultView: TextView
     private lateinit var devMenu: LinearLayout
     private lateinit var menuTitle: TextView
@@ -103,6 +105,7 @@ class DevClientActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("mpf_devclient", MODE_PRIVATE)
         buildUi()
+        NativeBridge.initHost(uiHost)
         renderRecents()
         log("USB works everywhere (adb reverse). Wi-Fi needs both devices on the same LAN.")
         setupShake()
@@ -325,7 +328,23 @@ class DevClientActivity : Activity() {
         resultContainer.visibility = View.GONE
         resultContainer.setBackgroundColor(Color.WHITE)
 
+        // The app's own view hierarchy (mpf.ui renders here). This is the
+        // same UiHost the release build uses — dev mode changes nothing
+        // about what the app looks like.
+        uiHost = UiHost(this)
+        uiHost.setOnLongClickListener {
+            toggleDevMenu()
+            true
+        }
+        resultContainer.addView(
+            uiHost,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
         resultView = TextView(this)
+        resultView.visibility = View.GONE
         resultView.textSize = 20f
         resultView.setTextColor(Color.parseColor("#111314"))
         resultView.setPadding(dp(4), dp(8), dp(4), dp(4))
@@ -420,7 +439,12 @@ class DevClientActivity : Activity() {
         if (!entry.isFile) return
         val result = NativeBridge.runLuaFile(entry.absolutePath)
         if (!result.startsWith("MPF:")) {
-            resultView.text = result
+            if (result.isNotEmpty() && !uiHost.hasContent()) {
+                resultView.text = result
+                resultView.visibility = View.VISIBLE
+            } else {
+                resultView.visibility = View.GONE
+            }
             menuStatus.text = "reloaded locally"
         } else {
             menuStatus.text = result
@@ -747,7 +771,12 @@ class DevClientActivity : Activity() {
                 devMenu.visibility = View.VISIBLE
                 log(result)
             } else {
-                resultView.text = result
+                if (result.isNotEmpty() && !uiHost.hasContent()) {
+                    resultView.text = result
+                    resultView.visibility = View.VISIBLE
+                } else {
+                    resultView.visibility = View.GONE
+                }
                 menuStatus.text = "bundle #$bundleId · $currentHost:$currentPort"
                 setStatus("bundle #$bundleId applied · $currentHost:$currentPort")
                 sendApplied(bundleId, true, null)
